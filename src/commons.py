@@ -20,6 +20,8 @@ PRODUCT_COLUMNS = [
     "MFR ID",
     "Domain",
     "Brand Name",
+    "Color",
+    "Size",
 ]
 PRODUCT_KEY = "Lumnes Product Url"   # dedupe key for CSV rows
 LINK_KEY = "url"                     # dedupe key for link/JSON rows
@@ -118,12 +120,34 @@ def load_product_urls(brand):
         return set()
 
 
+def _ensure_product_csv_schema(path):
+    """Add newly supported product columns to an existing CSV, preserving rows."""
+    if not path.exists():
+        return PRODUCT_COLUMNS.copy()
+
+    existing_columns = list(pd.read_csv(path, nrows=0).columns)
+    columns = PRODUCT_COLUMNS + [
+        column for column in existing_columns if column not in PRODUCT_COLUMNS
+    ]
+    if columns != existing_columns:
+        df = pd.read_csv(path)
+        for column in PRODUCT_COLUMNS:
+            if column not in df.columns:
+                df[column] = None
+        df = df[columns]
+        tmp = Path(str(path) + ".tmp")
+        df.to_csv(tmp, index=False, encoding="utf-8-sig")
+        os.replace(tmp, path)
+    return columns
+
+
 def limit_current_products(brand, max_rows):
     """Deduplicate and cap today's brand CSV, returning its retained product URLs."""
     path = out_path("CSV", products_file_name(brand))
     if not path.exists():
         return set()
 
+    _ensure_product_csv_schema(path)
     df = pd.read_csv(path)
     if PRODUCT_KEY not in df.columns:
         raise ValueError(f"{path} is missing the required {PRODUCT_KEY!r} column")
@@ -160,8 +184,9 @@ def append_product(brand, record, known_urls=None, *, max_rows=None, current_url
         return False
     path = out_path("CSV", products_file_name(brand))
     new_file = not path.exists()
+    columns = _ensure_product_csv_schema(path)
     with open(path, "a", newline="", encoding="utf-8-sig") as f:
-        w = csv.DictWriter(f, fieldnames=PRODUCT_COLUMNS, extrasaction="ignore")
+        w = csv.DictWriter(f, fieldnames=columns, extrasaction="ignore")
         if new_file:
             w.writeheader()
         w.writerow(record)

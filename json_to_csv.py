@@ -18,6 +18,9 @@ COLUMNS = [
     "Lumens BSR rank",
     "MFR ID",
     "Domain",
+    "Brand Name",
+    "Color",
+    "Size",
 ]
 
 

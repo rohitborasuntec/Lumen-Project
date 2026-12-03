@@ -8,6 +8,8 @@ Keeps the same public API:
 Relies on driver.py's create_browser_context for the persistent profile
 and Cloudflare handling. Scrapy.Selector is replaced by lxml.html, which
 ships with Scrapy anyway.
+
+Competitor price extraction now lives in src/automation/competitor_pipeline.py.
 """
 
 from __future__ import annotations
@@ -28,19 +30,19 @@ import pandas as pd
 import price_fetch
 
 from src.automation.pw_driver import create_browser_context, safe_goto
+from src.automation.competitor_pipeline import CompetitorPipeline
 from src.logging import logger
 from src.commons import (
     append_product, build_master, find_latest, limit_current_products, load_links,
-    load_product_urls, out_path, overwrite_links, products_file_name,
+    links_file_name, load_product_urls, out_path, overwrite_links, products_file_name,
     reset_current_products,
 )
 
 
 RESTART_EVERY = 50
 PRODUCT_WORKERS = 3
-COMPETITOR_WORKERS = 3
 QUEUE_SIZE = PRODUCT_WORKERS * 2
-MAX_LINKS_PER_BRAND = 2
+MAX_LINKS_PER_BRAND = 1
 LINK_SCHEMA = "product-cards-v1"
 LINKS_STATUS = "Lumen Links Status"
 PRODUCTS_STATUS = "Lumen Product Status"
@@ -71,14 +73,10 @@ class Lumen:
         self.product_pages = []
         self.competitor_pages = []
         self._loads = 0                 # instance counter (was class-level; see notes)
-        self.competitor_queue = None
-        self.competitor_done = {}
-        self.competitor_pending = set()
-        self.competitor_pending_lock = None
-        self.competitor_checkpoint_lock = None
-        self.competitor_checkpoint_path = None
-        self.competitor_report_path = None
-        self.competitor_sellers = {}
+
+        # Competitor pipeline (built lazily via _build_competitor_pipeline)
+        self.competitor: CompetitorPipeline | None = None
+
         self.product_names = {}
 
     # ------------------------------------------------------------------ browser lifecycle
@@ -96,7 +94,7 @@ class Lumen:
                 self.competitor_pages = [
                     page for page in self.competitor_pages if not page.is_closed()
                 ]
-                while len(self.competitor_pages) < COMPETITOR_WORKERS:
+                while len(self.competitor_pages) < 3:
                     self.competitor_pages.append(await self.context.new_page())
                 return
             except Exception:
@@ -108,9 +106,7 @@ class Lumen:
         )
         self.context, self.page = await self._pw_cm.__aenter__()
         self.product_pages = [await self.context.new_page() for _ in range(PRODUCT_WORKERS)]
-        self.competitor_pages = [
-            await self.context.new_page() for _ in range(COMPETITOR_WORKERS)
-        ]
+        self.competitor_pages = [await self.context.new_page() for _ in range(3)]
         logger.info("[browser] persistent context ready")
 
     async def _close_browser(self) -> None:
@@ -203,9 +199,40 @@ class Lumen:
         mfr_nodes = doc.xpath(
             '//div[@data-testid="pdp-manufacturer-id"]//div[@class="id-number"]/text()'
         )
-        mfr_id = mfr_nodes[0].strip() if mfr_nodes else None
 
+        brand_nodes = doc.xpath('//p[@class="brandName"]//text()')
+        brand_name = " ".join(t.strip() for t in brand_nodes if t.strip()) or None
+        
+        mfr_id = mfr_nodes[0].strip() if mfr_nodes else None
+        
+        color_nodes = doc.xpath('//div[@data-testid="pdp-variant-finish-selected"]/span/text()')
+        color = color_nodes[0].strip() if color_nodes else None
+        image_url_node = doc.xpath('//img[@class="magnifier-image" and @data-testid="pdp-magnifier-image"]/@src')
+
+        image_url = image_url_node[0].strip() if image_url_node else None
+        # if not image_url:
+        #     breakpoint()
+            # raise RuntimeError("Could not find product image URL")
+        size_nodes = doc.xpath('//div[@data-testid="pdp-variant-size-selected"]/span/text()')
+        size = size_nodes[0].strip() if size_nodes else None
+        color = None
+        size = None
         price = None
+        
+        def first_nonempty(pattern, src, invalid=("", "0", "0.0", "0.00")):
+            for m in re.finditer(pattern, src):
+                val = m.group(1).strip()
+                if val and val not in invalid:
+                    return val
+            return None
+
+
+        # Allow letters, digits, spaces, hyphens, #, ., / — broad enough for real colors
+        color = first_nonempty(r'"color"\s*:\s*"([^"]+)"', page_source)
+
+        # Sizes are usually numeric or short labels ("S", "M", "L", "XL", "24", "24 in")
+        size = first_nonempty(r'"size"\s*:\s*"([^"]+)"', page_source)
+
         for m in re.finditer(r'"price"\s*:\s*"?([0-9][0-9,]*\.?[0-9]*)"?', page_source):
             val = m.group(1).replace(",", "").strip()
             if val and val not in ("0", "0.0", "0.00"):
@@ -222,24 +249,26 @@ class Lumen:
                     break
 
         logger.info(f"MFR ID : {mfr_id} and Price : {price}")
-        return mfr_id, price
+        return mfr_id, price, brand_name, color, size, image_url
 
-    async def parse_product(self, page, product, link, rank, brand_name):
+    async def parse_product(self, page, product, link, rank):
         lumens_url = urljoin("https://www.lumens.com/", product["url"])
         if not await self.safe_get(lumens_url, page=page):
             raise RuntimeError(f"could not load {lumens_url}")
 
         html = await page.content()
-        mfr_id, price = self.extract_details(html)
+        mfr_id, price , brand_name , color , size , image_url = self.extract_details(html)
         return {
             "Lumnes Product Name": product.get("name"),
             "Lumnes Product Url": lumens_url,
-            "Lumnes Product Image Url": product.get("image"),
+            "Lumnes Product Image Url": image_url,
             "Lumens Product Price": price.replace(",", "") if price else None,
             "Lumens BSR rank": rank,
             "MFR ID": mfr_id,
             "Domain": link.split("com/")[-1].split("/")[0],
             "Brand Name": brand_name,
+            "Color": color,
+            "Size": size,
         }
 
     # ------------------------------------------------------------------ links
@@ -341,36 +370,22 @@ class Lumen:
         products = (data.get("object") or {}).get("products") or []
         return list(self._brand_products(products, brand_name)), bool(products)
 
-    def _initialize_competitor_pipeline(self) -> None:
-        """Prepare price_fetch checkpointing and seller domains from this workbook."""
-        self.competitor_checkpoint_path = out_path(
-            "JSON", "Competitor Price Progress.jsonl",
+    # ------------------------------------------------------------------ competitor pipeline factory
+    def _build_competitor_pipeline(self) -> CompetitorPipeline:
+        """Instantiate and initialize the extracted competitor pipeline."""
+        cp = CompetitorPipeline(
+            context=self.context,
+            pages=self.competitor_pages,
+            sellers=self.seller_sites,
+            checkpoint_path=out_path("JSON", "Competitor Price Progress.jsonl"),
+            report_path=out_path("XLSX", "Competitor Price Comparison.xlsx"),
+            log=logger.info,
+            overwrite_links=overwrite_links,
         )
-        self.competitor_report_path = out_path(
-            "XLSX", "Competitor Price Comparison.xlsx",
-        )
-        price_fetch.CHECKPOINT = self.competitor_checkpoint_path
-        price_fetch.LEGACY_CHECKPOINT = None
-        price_fetch._blocked_hosts.clear()
-        self.competitor_done = price_fetch.load_checkpoint()
-        self.competitor_pending = set(self.competitor_done)
-        self.competitor_pending_lock = asyncio.Lock()
-        self.competitor_checkpoint_lock = asyncio.Lock()
-        self.competitor_queue = asyncio.Queue(maxsize=COMPETITOR_WORKERS * 2)
-        self.competitor_sellers = {}
-        for seller_url in self.seller_sites:
-            if not isinstance(seller_url, str) or not seller_url.strip():
-                continue
-            seller_url = seller_url.strip()
-            host = price_fetch.norm_host(seller_url)
-            if host:
-                self.competitor_sellers[host] = seller_url
+        cp.initialize()
+        return cp
 
-        logger.info(
-            "[competitors] ready: %s seller domains, %s checkpointed products",
-            len(self.competitor_sellers), len(self.competitor_done),
-        )
-
+    # ------------------------------------------------------------------ schema reset
     def _prepare_product_card_schema(self) -> None:
         """Discard today's old variant-URL state once; never touch prior dates."""
         legacy_brands = set()
@@ -408,107 +423,16 @@ class Lumen:
                 path.unlink()
         self.save_excel()
 
-    async def _schedule_competitor(self, record, product, link_products, brand_name, write_lock):
-        """Queue one extracted Lumens record once; checkpointed URLs are never repeated."""
-        if self.competitor_queue is None:
-            return
-        product_url = record.get("Lumnes Product Url")
-        if not product_url:
-            return
-
-        async with self.competitor_pending_lock:
-            if product_url in self.competitor_done:
-                async with write_lock:
-                    product["Competitor Status"] = "Completed"
-                    product["Competitor Result Count"] = len(
-                        self.competitor_done[product_url],
-                    )
-                    overwrite_links(brand_name, link_products)
-                return
-            if product_url in self.competitor_pending:
-                return
-            self.competitor_pending.add(product_url)
-            async with write_lock:
-                product["Competitor Status"] = "In Progress"
-                overwrite_links(brand_name, link_products)
-
-        try:
-            await self.competitor_queue.put(
-                (record, product, link_products, brand_name, write_lock),
-            )
-        except BaseException:
-            async with self.competitor_pending_lock:
-                self.competitor_pending.discard(product_url)
-            raise
-
-    async def _competitor_worker(self, worker_id, page) -> None:
-        while True:
-            job = await self.competitor_queue.get()
-            try:
-                if job is None:
-                    return
-                record, product, link_products, brand_name, write_lock = job
-                product_url = record["Lumnes Product Url"]
-                competitor_product = {
-                    "name": record.get("Lumnes Product Name") or "",
-                    "url": product_url,
-                    "image": record.get("Lumnes Product Image Url"),
-                    "price": price_fetch.parse_price(record.get("Lumens Product Price")),
-                    "rank": record.get("Lumens BSR rank"),
-                    "mfr": str(record.get("MFR ID") or "").strip(),
-                }
-                try:
-                    logger.info("[competitor-%s] Comparing %s", worker_id, product_url)
-                    rows = await price_fetch.process_product(
-                        self.context, page, competitor_product,
-                        self.competitor_sellers, debug_dir=None,
-                    )
-                    async with self.competitor_checkpoint_lock:
-                        with open(self.competitor_checkpoint_path, "a", encoding="utf-8") as f:
-                            f.write(json.dumps({"key": product_url, "rows": rows}, default=str) + "\n")
-                        self.competitor_done[product_url] = rows
-                    async with write_lock:
-                        product["Competitor Status"] = "Completed"
-                        product["Competitor Result Count"] = len(rows)
-                        overwrite_links(brand_name, link_products)
-                    try:
-                        await page.goto("about:blank", wait_until="commit")
-                    except Exception:
-                        pass
-                except Exception as exc:
-                    logger.error(
-                        "[competitor-%s] Failed %s: %s: %s",
-                        worker_id, product_url, type(exc).__name__, exc,
-                    )
-                    async with write_lock:
-                        product["Competitor Status"] = f"Failed: {type(exc).__name__}: {exc}"[:240]
-                        overwrite_links(brand_name, link_products)
-                        if str(product.get("Status", "")).startswith("Completed"):
-                            product["Status"] = "Completed"
-                    try:
-                        await page.goto("about:blank", wait_until="commit")
-                    except Exception:
-                        pass
-            finally:
-                if job is not None:
-                    async with self.competitor_pending_lock:
-                        self.competitor_pending.discard(job[0].get("Lumnes Product Url"))
-                self.competitor_queue.task_done()
-
-    async def _write_competitor_report(self) -> None:
-        if not self.competitor_done or self.competitor_report_path is None:
-            return
-        rows = [row for product_rows in self.competitor_done.values() for row in product_rows]
-        for row in rows:
-            product_name = self.product_names.get(row.get("Url"))
-            if product_name:
-                row["Product Name"] = product_name
-        await asyncio.to_thread(price_fetch.write_excel, rows, self.competitor_report_path)
-        logger.info("[competitors] saved %s rows to %s", len(rows), self.competitor_report_path)
-
+    # ------------------------------------------------------------------ per-brand
     async def _process_brand(self, index, row) -> None:
         """Extract links and scrape products concurrently using a bounded queue."""
         await self._ensure_browser()
+
+        # Lazily build the pipeline if _process_brand is called in isolation.
+        if self.competitor is None:
+            self.competitor = self._build_competitor_pipeline()
+            self.competitor.start_workers()
+
         brand_name = row[BRAND_COL]
         link = row[LINK_COL]
         raw_links = load_links(brand_name)
@@ -555,7 +479,10 @@ class Lumen:
         product_queue_done = asyncio.Event()
         link_status = str(self.df.at[index, LINKS_STATUS]).strip()
         links_done = (
-            link_status == filtered_links_status
+            (
+                link_status == filtered_links_status
+                and find_latest("JSON", links_file_name(brand_name)) is not None
+            )
             or len(link_products) >= MAX_LINKS_PER_BRAND
         )
 
@@ -577,7 +504,7 @@ class Lumen:
                     lumens_url = urljoin("https://www.lumens.com/", product["url"])
 
                     if product_queue_done.is_set():
-                        await self._schedule_competitor(
+                        await self.competitor.schedule(
                             saved_records.get(lumens_url, {
                                 "Lumnes Product Url": lumens_url,
                                 "Lumnes Product Name": product.get("name"),
@@ -607,7 +534,7 @@ class Lumen:
                     if already_done:
                         saved_record = saved_records.get(lumens_url)
                         if saved_record:
-                            await self._schedule_competitor(
+                            await self.competitor.schedule(
                                 saved_record, product, link_products, brand_name, write_lock,
                             )
                         continue
@@ -616,7 +543,7 @@ class Lumen:
 
                     try:
                         logger.info("[product-%s] Going to %s", worker_id, lumens_url)
-                        record = await self.parse_product(page, product, link, rank, brand_name)
+                        record = await self.parse_product(page, product, link, rank)
                         async with write_lock:
                             saved = append_product(
                                 brand_name,
@@ -638,7 +565,7 @@ class Lumen:
                                     record.get("Lumens Product Price"),
                                 ),
                             }
-                            await self._schedule_competitor(
+                            await self.competitor.schedule(
                                 record, product, link_products, brand_name, write_lock,
                             )
                         await self.clear_memory(page)
@@ -665,7 +592,7 @@ class Lumen:
                             changed = True
                         saved_record = saved_records.get(lumens_url)
                         if saved_record:
-                            await self._schedule_competitor(
+                            await self.competitor.schedule(
                                 saved_record, product, link_products, brand_name, write_lock,
                             )
                         continue
@@ -750,11 +677,11 @@ class Lumen:
         left = sum(
             1 for product in link_products
             if product.get("Status") != "Completed"
-            and not str(product.get("Status", "")).startswith("Skipped - 96 product limit")
+            and not str(product.get("Status", "")).startswith(f"Skipped - {MAX_LINKS_PER_BRAND} product limit")
         )
         self.set_status(
             index, PRODUCTS_STATUS,
-            "Completed (96 product limit)" if left == 0 and len(current_product_urls) >= MAX_LINKS_PER_BRAND
+            f"Completed ({MAX_LINKS_PER_BRAND} product limit)" if left == 0 and len(current_product_urls) >= MAX_LINKS_PER_BRAND
             else "Completed" if left == 0 else f"Partial {left} left",
         )
         logger.info("Lumen Product Status for %s: %s left", brand_name, left)
@@ -768,11 +695,10 @@ class Lumen:
         try:
             await self._ensure_browser()
             self._prepare_product_card_schema()
-            self._initialize_competitor_pipeline()
-            competitor_workers = [
-                asyncio.create_task(self._competitor_worker(worker_id, page))
-                for worker_id, page in enumerate(self.competitor_pages, start=1)
-            ]
+
+            self.competitor = self._build_competitor_pipeline()
+            self.competitor.start_workers()
+
             extra_pages = []
             try:
                 await self.parse()
@@ -782,25 +708,16 @@ class Lumen:
                 extra_pages = list(self.product_pages)
                 if self.page is not None and not self.page.is_closed():
                     extra_pages.append(self.page)
-                next_worker_id = len(competitor_workers) + 1
-                for page in extra_pages:
-                    if not page.is_closed():
-                        competitor_workers.append(asyncio.create_task(
-                            self._competitor_worker(next_worker_id, page),
-                        ))
-                        next_worker_id += 1
-
-                await self.competitor_queue.join()
+                await self.competitor.reassign_pages(extra_pages)
+                await self.competitor.join_and_shutdown()
             finally:
-                for _ in competitor_workers:
-                    await self.competitor_queue.put(None)
-                await asyncio.gather(*competitor_workers)
                 for page in extra_pages:
                     if not page.is_closed():
                         await page.close()
         finally:
             try:
-                await self._write_competitor_report()
+                if self.competitor is not None:
+                    await self.competitor.write_report(self.product_names)
             except Exception:
                 logger.error(
                     "Could not write competitor report\n%s",
