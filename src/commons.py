@@ -105,6 +105,52 @@ def overwrite_links(brand, products):
     _atomic_json_write(out_path("JSON", links_file_name(brand)), products)
 
 
+def lumen_item_ids_file_name():
+    return "Lumens Completed Item IDs.json"
+
+
+def load_completed_lumen_item_ids():
+    """Load completed Lumens catalog item IDs, keyed by Lumens item ID."""
+    path = find_latest("JSON", lumen_item_ids_file_name())
+    if not path:
+        return set()
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (json.JSONDecodeError, OSError):
+        return set()
+    if isinstance(data, dict):
+        return {str(item_id).strip() for item_id in data if str(item_id).strip()}
+    if isinstance(data, list):
+        return {
+            str(item.get("lumen_item_id", "")).strip()
+            for item in data
+            if isinstance(item, dict) and str(item.get("lumen_item_id", "")).strip()
+        }
+    return set()
+
+
+def save_completed_lumen_item_id(item_id, brand, product_url):
+    """Persist a completed Lumens catalog item ID (never the manufacturer ID)."""
+    item_id = str(item_id or "").strip()
+    if not item_id:
+        return
+    path = out_path("JSON", lumen_item_ids_file_name())
+    try:
+        with open(path, encoding="utf-8") as f:
+            records = json.load(f)
+    except (json.JSONDecodeError, OSError):
+        records = {}
+    if not isinstance(records, dict):
+        records = {}
+    records[item_id] = {
+        "brand": str(brand),
+        "url": str(product_url),
+        "status": "Completed",
+    }
+    _atomic_json_write(path, records)
+
+
 # ----------------------------------------------------------------- CSV (products)
 def products_file_name(brand):
     return f"{safe_name(brand)} Products data.csv"

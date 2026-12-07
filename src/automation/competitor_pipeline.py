@@ -44,6 +44,7 @@ import os
 import random
 import re
 import time
+from datetime import date
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Callable, Optional
@@ -62,19 +63,39 @@ from rapidfuzz import fuzz
 
 from src.automation import img_compare as image_compare
 from src.automation.captcha_playwright import is_captcha_page, solve_captcha_playwright
+from src.automation.challenge_handler import *
 
 # --------------------------------------------------------------------------- config
 COMPETITOR_WORKERS = 3
 
-GOOGLE_SHOPPING_URL = "https://www.google.com/search?q={query}"
+# udm=28 opens the Shopping vertical directly; gl/hl pin results to the US market
+# so every run sees the same sellers and prices (USD) regardless of where it runs.
+GOOGLE_SHOPPING_URL = "https://www.google.com/search?q={query}&udm=28&gl=us&hl=en"
 
 MAX_PRODUCTS_TO_CHECK = 10          # first N cards on the results page
 MAX_MORE_STORES_CLICKS = 6
-MATCHING_VERSION = 7                # bumped: logic changed, old checkpoints are ignored
+MATCHING_VERSION = 8                # bumped: matching/price logic changed, old checkpoints are ignored
 BLOCK_LIMIT = 3
-COLOR_MATCH_THRESHOLD = 80
+COLOR_MATCH_THRESHOLD = 90          # applied to token_set_ratio (see color_score)
 SELLER_FUZZY_THRESHOLD = 80
-VERIFY_LUMENS = True                # the old found=False mode; False = old found=True
+# Lumens-page verification is only needed when a card was matched by IMAGE alone.
+# A card whose title contains the MFR ID is already identified; requiring a Lumens
+# offer for it rejected products that Lumens simply doesn't advertise on Google.
+VERIFY_LUMENS = True
+
+# Seller pages are opened in parallel: at most this many at once overall,
+# and never more than SELLER_PER_DOMAIN at once on the same site.
+SELLER_CONCURRENCY = 4
+SELLER_PER_DOMAIN = 1
+
+# When Google blocks a search that cannot be cleared, all workers pause before
+# the next Google request (doubles on each consecutive block, capped).
+GOOGLE_BACKOFF_START_S = 60
+GOOGLE_BACKOFF_MAX_S = 15 * 60
+
+# Row statuses. Only STATUS_OK rows count as "priced" in the Summary sheet.
+STATUS_OK = "OK"
+REVIEW_PREFIX = "Review: "
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -88,7 +109,7 @@ BLOCK_MARKERS = (
 )
 
 PAGE_OPEN_TIMEOUT_MS = 30_000
-SELLER_INITIAL_SETTLE_MS = 3_500
+SELLER_INITIAL_SETTLE_MS = 1_500
 SELLER_BLOCK_WAIT_MS = 20_000
 LUMENS_VERIFY_SETTLE_MS = 3_000
 
@@ -148,12 +169,12 @@ JSON_PICK_PRIORITY = [
 ]
 
 REPORT_COLUMNS = [
-    "Lumens Product Name", "MFR ID", "Lumens URL", "Lumens Price",
+    "Lumens Product Name", "MFR ID", "Lumens URL", "Lumens Price", "Lumens Color",
     "Search Query", "Search URL", "Match Method", "Matched Google Title",
     "Seller", "Seller Domain", "Seller URL", "Final URL",
     "Google Listed Price", "Seller Page Price", "Price Source",
-    "Price Diff (Seller - Lumens)", "MFR On Seller Page",
-    "Other Domains Offered", "Status", "Screenshot",
+    "Price Diff (Seller - Lumens)", "MFR On Seller Page", "Colour Confirmed On Google",
+    "Other Domains Offered", "Status", "Google Shopping Screenshot", "Screenshot",
 ]
 
 # --------------------------------------------------------------------------- page JS
@@ -234,7 +255,7 @@ JSON_SCRIPTS_JS = """
   .filter(s => s.text)
 """
 
-META_PRICE_JS = """
+META_PRICE_JS = r"""
 () => {
   const sels = ['meta[property="product:price:amount"]', 'meta[property="og:price:amount"]',
                 'meta[itemprop="price"]', '[itemprop="price"]'];
@@ -242,19 +263,117 @@ META_PRICE_JS = """
     const el = document.querySelector(s);
     if (!el) continue;
     const v = el.getAttribute('content') || el.getAttribute('value') || el.textContent;
-    if (v && /\\d/.test(v)) return { value: v, source: s };
+    if (v && /\d/.test(v)) return { value: v, source: s };
   }
   const d = document.querySelector('[data-price]');
-  if (d && /\\d/.test(d.getAttribute('data-price') || '')) return { value: d.getAttribute('data-price'), source: '[data-price]' };
-  for (const el of document.querySelectorAll('[class*="price" i]')) {
-    if (el.closest('del, s, [class*="was" i], [class*="old" i], [class*="strike" i], [class*="compare" i], [class*="msrp" i]')) continue;
-    const m = (el.textContent || '').match(/\\$\\s?\\d[\\d,]*(?:\\.\\d{2})?/);
-    if (m) return { value: m[0], source: 'dom:class*=price' };
-  }
+  if (d && /\d/.test(d.getAttribute('data-price') || ''))
+    return { value: d.getAttribute('data-price'), source: '[data-price]' };
+
+  const STRIKE = 'del, s, strike, [class~="old"], [class*="old-price" i], [class*="price-old" i], '
+               + '[class*="was-" i], [class*="-was" i], [class*="strike" i], [class*="compare" i], '
+               + '[class*="msrp" i], [class*="original" i], [class*="list-price" i]';
+  const money = /\$\s?\d[\d,]*(?:\.\d{2})?/;
+  const read = el => {
+    if (el.closest(STRIKE)) return null;
+    const c = el.cloneNode(true);
+    c.querySelectorAll(STRIKE).forEach(n => n.remove());
+    const m = (c.textContent || '').match(money);
+    return m ? m[0] : null;
+  };
+  const passes = [
+    '[class*="sale" i][class*="price" i], [class*="special" i][class*="price" i], [class*="current" i][class*="price" i]',
+    '[class*="price" i]',
+  ];
+  for (const q of passes)
+    for (const el of document.querySelectorAll(q)) {
+      const v = read(el);
+      if (v) return { value: v, source: 'dom:class*=price' };
+    }
   return null;
 }
 """
 
+def price_on_page(price, body) -> bool:
+    """True if the number appears in the page's visible text (with or without cents)."""
+    if price is None or not body:
+        return False
+    forms = {f"{price:,.2f}", f"{price:.2f}"}
+    if float(price).is_integer():
+        forms |= {f"{price:,.0f}", f"{price:.0f}"}
+    return any(re.search(r"(?<![\d.,])" + re.escape(f) + r"(?!\d|[.,]\d)", body) for f in forms)
+
+
+# Finds the price a shopper sees: the first non-struck, non-financing, non-carousel money text in the
+# smallest block that contains the Add-to-cart button (fallback: after the H1).
+BUYBOX_PRICE_JS = r"""
+() => {
+  const MONEY = /\$\s?\d[\d,]*(?:\.\d{2})?/;
+  const SKIP_SELF = /save|\boff\b|rebate|reward|credit|refund|from\s*\$|starting/i;
+  const SKIP_CTX = /shipping|orders? over|minimum|\/\s?mo\b|per month|payments? of|financ|as low as|installment|gift card/i;
+  const NOISE = /carousel|recommend|related|similar|upsell|cross-?sell|slider|swiper|more-from|also-viewed|recently|sponsored|you-?may/i;
+  const vis = el => {
+    const r = el.getBoundingClientRect(), cs = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none'
+           && parseFloat(cs.opacity) > 0.1;
+  };
+  const struck = el => {
+    for (let n = el; n && n !== document.body; n = n.parentElement) {
+      if (/^(DEL|S|STRIKE)$/.test(n.tagName)) return true;
+      const cs = getComputedStyle(n);
+      if (String(cs.textDecorationLine || cs.textDecoration || '').includes('line-through')) return true;
+    }
+    return false;
+  };
+  const noisy = el => {
+    for (let n = el; n && n !== document.body; n = n.parentElement) {
+      if (/^(FOOTER|NAV)$/.test(n.tagName) || n.getAttribute('role') === 'banner') return true;
+      const s = (n.id || '') + ' ' + (typeof n.className === 'string' ? n.className : '')
+              + ' ' + (n.getAttribute('aria-label') || '') + ' ' + (n.getAttribute('data-testid') || '');
+      if (NOISE.test(s)) return true;
+    }
+    return false;
+  };
+  const moneyNodes = root => {
+    const out = [];
+    const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    for (let t = w.nextNode(); t; t = w.nextNode()) {
+      const txt = t.nodeValue || '';
+      if (!MONEY.test(txt)) continue;
+      const el = t.parentElement;
+      if (!el || !vis(el) || struck(el) || noisy(el)) continue;
+      const own = txt.trim();
+      if (SKIP_SELF.test(own) || SKIP_CTX.test(own)) continue;
+      const elText = (el.textContent || '').trim();
+      if (elText.length < 40 && (SKIP_SELF.test(elText) || SKIP_CTX.test(elText))) continue;
+      out.push({ el, text: txt.match(MONEY)[0] });
+    }
+    return out;
+  };
+  const climb = (start, after) => {
+    let c = start.parentElement;
+    for (let i = 0; i < 8 && c && c !== document.body; i++, c = c.parentElement) {
+      for (const n of moneyNodes(c)) {
+        if (after && !(after.compareDocumentPosition(n.el) & Node.DOCUMENT_POSITION_FOLLOWING)) continue;
+        return n;
+      }
+    }
+    return null;
+  };
+  const ctas = [...document.querySelectorAll('button, [role="button"], input[type="submit"], a')]
+    .filter(b => vis(b) && !noisy(b) && /add\s*to\s*(cart|bag|basket)|buy\s*now/i.test(
+        (b.innerText || b.value || b.getAttribute('aria-label') || '').trim()));
+  for (const b of ctas) {
+    const hit = climb(b, null);
+    if (hit) return { value: hit.text, source: 'cta' };
+  }
+  for (const h of document.querySelectorAll('h1')) {
+    if (!vis(h) || noisy(h)) continue;
+    const hit = climb(h, h);
+    if (hit) return { value: hit.text, source: 'h1' };
+  }
+  return null;
+}
+"""
 
 # --------------------------------------------------------------------------- small helpers
 def _norm(s) -> str:
@@ -264,6 +383,120 @@ def _norm(s) -> str:
 def _contains(text, code) -> bool:
     nc = _norm(code)
     return len(nc) >= 4 and nc in _norm(text)
+
+
+def mfr_variants(mfr) -> list[str]:
+    """Ways sellers write the same MFR ID: 'SL 2707AN' -> ['SL 2707AN', 'SL2707AN', 'SL-2707AN']."""
+    m = re.sub(r"\s+", " ", str(mfr or "")).strip()
+    if not m:
+        return []
+    parts = re.split(r"[\s\-_/]+", m)
+    out = []
+    for v in (m, "".join(parts), "-".join(parts)):
+        if v and v not in out:
+            out.append(v)
+    return out
+
+
+def card_has_mfr(text, mfr) -> bool:
+    """True when the full MFR ID (incl. its colour/size suffix) appears in the text,
+    in any spelling. 'Kuzco 81711-BK' and 'Kuzco 81711BK' match 81711-BK;
+    'Kuzco 81711-WH' does not (different colour)."""
+    nt = _norm(text)
+    nm = _norm(mfr)
+    if len(nm) < 4 or nm not in nt:
+        return False
+    # Reject when the match is only a prefix of a longer code: '81711-BK' inside
+    # '81711-BKS' / 'SL2707ANX'. Check the character right after each occurrence
+    # in the original text (letters/digits continuing the code = different SKU).
+    pattern = r"[\s\-_/]*".join(re.escape(ch) for ch in nm)
+    for m in re.finditer(pattern, str(text or ""), flags=re.I):
+        after = str(text)[m.end():m.end() + 1]
+        before = str(text)[max(m.start() - 1, 0):m.start()] if m.start() > 0 else ""
+        if not (after and after.isalnum()) and not (before and before.isalnum()):
+            return True
+    return False
+
+
+def clean_brand(brand) -> str:
+    """CSV brand is like 'by Chapman & Myers for Visual Comfort Signature'.
+    Return the manufacturer only: 'Visual Comfort Signature'."""
+    b = re.sub(r"\s+", " ", str(brand or "")).strip()
+    b = re.sub(r"^by\s+", "", b, flags=re.I)
+    if re.search(r"\s+for\s+", b, flags=re.I):
+        b = re.split(r"\s+for\s+", b, flags=re.I)[-1]
+    return b.strip()
+
+
+def color_score(target, label) -> tuple[float, float]:
+    """(token_set_ratio, ratio) between the wanted colour and a variant label.
+    token_set_ratio handles 'Black' vs 'Matte Black' (100) where plain ratio gives 62;
+    ratio is the tie-breaker so an exact label beats a longer one."""
+    t = re.sub(r"\s+", " ", str(target or "").lower()).strip()
+    l = re.sub(r"\s+", " ", str(label or "").lower()).strip()
+    if not t or not l:
+        return 0.0, 0.0
+    return float(fuzz.token_set_ratio(t, l)), float(fuzz.ratio(t, l))
+
+
+def color_matches(target, label, threshold: int = COLOR_MATCH_THRESHOLD) -> bool:
+    return color_score(target, label)[0] >= threshold
+
+
+def best_color_label(target, labels, threshold: int = COLOR_MATCH_THRESHOLD) -> Optional[str]:
+    """Best variant label for the wanted colour, or None if nothing is close enough."""
+    scored = [(color_score(target, l), l) for l in labels if l]
+    scored = [s for s in scored if s[0][0] >= threshold]
+    if not scored:
+        return None
+    scored.sort(key=lambda s: s[0], reverse=True)
+    return scored[0][1]
+
+
+def _variant_id_from_url(url) -> str:
+    """Selected-variant id carried in the seller URL (Shopify ?variant=, Wayfair piid=, etc.)."""
+    try:
+        q = parse_qs(urlparse(str(url or "")).query)
+    except ValueError:
+        return ""
+    for k in ("variant", "variantId", "variant_id", "piid", "skuId", "sku"):
+        if q.get(k) and q[k][0]:
+            return q[k][0]
+    return ""
+
+
+def dedupe_cards(cards: list[dict]) -> list[dict]:
+    """Keep page order; one card per Google product id. Never drop a card for
+    having an empty title."""
+    seen, out = set(), []
+    for c in cards or []:
+        key = c.get("pid") or f"idx{c.get('idx')}"
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(c)
+    return out
+
+
+def row_status(*, mfr_on_page: bool, color_confirmed: bool, price_confidence: str) -> str:
+    reasons = []
+    if not mfr_on_page:
+        reasons.append("MFR ID not seen on seller page")
+        if not color_confirmed:
+            reasons.append("colour not confirmed on Google")
+    if price_confidence == "low":
+        reasons.append("price read from page text, not product data")
+    elif price_confidence == "ambiguous":
+        reasons.append("page lists several variant prices; selected-variant price used")
+    elif price_confidence == "mismatch":
+        reasons.append("structured-data price differs from the price shown on the page (page price used)")
+    elif price_confidence == "unseen":
+        reasons.append("price not visible in the page text")
+    return STATUS_OK if not reasons else REVIEW_PREFIX + "; ".join(reasons)
+
+def is_blocked_row(row: dict) -> bool:
+    st = str(row.get("Status", "")).lower()
+    return st.startswith("blocked") or st.startswith("skipped: host blocked")
 
 
 def _slug(s, n: int = 60) -> str:
@@ -372,26 +605,44 @@ def _clean_color(color: str) -> str:
 
 
 def _offer_prices(offers) -> list:
+    """[(price, currency, offer_ident)] -- offer_ident holds the offer's own sku/mpn/url,
+    which on multi-variant pages is what tells the variants apart."""
     out = []
     if isinstance(offers, list):
         for o in offers:
             out += _offer_prices(o)
     elif isinstance(offers, dict):
-        for k in ("price", "lowPrice"):
-            if offers.get(k) not in (None, ""):
-                out.append((offers[k], offers.get("priceCurrency")))
-                return out
+        ident = " ".join(str(offers.get(k, "")) for k in ("sku", "mpn", "gtin", "url", "name"))
+        lo, hi = offers.get("lowPrice"), offers.get("highPrice")
+        # AggregateOffer with lowPrice != highPrice is a RANGE over variants. Its lowPrice is
+        # the cheapest variant, not the one on screen, so it is skipped.
+        is_range = (offers.get("@type") == "AggregateOffer"
+                    and lo not in (None, "") and hi not in (None, "")
+                    and _to_float(lo) != _to_float(hi))
+        if not is_range:
+            for k in ("price", "lowPrice"):
+                if offers.get(k) not in (None, ""):
+                    out.append((offers[k], offers.get("priceCurrency"), ident))
+                    return out
         spec = offers.get("priceSpecification")
         if spec:
-            out += _offer_prices(spec)
+            out += [(p, c, ident + " " + i) for p, c, i in _offer_prices(spec)]
         if offers.get("offers"):
             out += _offer_prices(offers["offers"])
     return out
 
 
-def _price_from_jsonld(blobs: list, mfr: str):
-    """JSON-LD price; prefers the Product whose sku/mpn/model/name contains the MFR ID."""
-    cands = []
+def _price_from_jsonld(blobs: list, mfr: str, page_url: str = "") -> dict:
+    """Pick the JSON-LD price of the variant we want.
+
+    Returns {"price", "currency", "match"} where match is:
+      "mfr"     - the Product/offer carrying the MFR ID (best)
+      "variant" - the offer for the variant selected in the page URL (?variant=...)
+      "single"  - only one distinct price on the page, so no ambiguity
+      "ambiguous" - several different prices and none tied to our MFR ID -> price None
+    """
+    cands = []   # (matches_mfr, matches_variant, price, currency)
+    variant_id = _variant_id_from_url(page_url)
 
     def walk(node):
         if isinstance(node, list):
@@ -404,11 +655,18 @@ def _price_from_jsonld(blobs: list, mfr: str):
             types = types if isinstance(types, list) else [types]
             if "Product" in types or "ProductGroup" in types or node.get("offers"):
                 ident = " ".join(str(node.get(k, "")) for k in
-                                 ("sku", "mpn", "model", "productID", "name"))
-                for val, cur in _offer_prices(node.get("offers")):
+                                 ("sku", "mpn", "model", "productID", "name", "url"))
+                for val, cur, offer_ident in _offer_prices(node.get("offers")):
                     f = _to_float(val)
-                    if f is not None:
-                        cands.append((_contains(ident, mfr), f, cur))
+                    if f is None or f <= 0:
+                        continue
+                    full = ident + " " + offer_ident
+                    cands.append((
+                        _contains(offer_ident, mfr),          # this exact offer is our MFR ID
+                        bool(variant_id) and variant_id in full,
+                        f, cur,
+                        _contains(ident, mfr),                # only the parent product mentions it
+                    ))
             if node.get("hasVariant"):
                 walk(node["hasVariant"])
 
@@ -418,11 +676,19 @@ def _price_from_jsonld(blobs: list, mfr: str):
         except (ValueError, TypeError):
             continue
     if not cands:
-        return None, None
+        return {"price": None, "currency": None, "match": None}
     for c in cands:
         if c[0]:
-            return c[1], c[2]
-    return cands[0][1], cands[0][2]
+            return {"price": c[2], "currency": c[3], "match": "mfr"}
+    for c in cands:
+        if c[1]:
+            return {"price": c[2], "currency": c[3], "match": "variant"}
+    parent_hits = [c for c in cands if c[4]]
+    if parent_hits and len({c[2] for c in parent_hits}) == 1:
+        return {"price": parent_hits[0][2], "currency": parent_hits[0][3], "match": "mfr"}
+    if len({c[2] for c in cands}) == 1:
+        return {"price": cands[0][2], "currency": cands[0][3], "match": "single"}
+    return {"price": None, "currency": None, "match": "ambiguous"}
 
 
 def extract_prices_from_json(blobs: list[str], limit: int = 300) -> list[dict]:
@@ -526,6 +792,9 @@ class PriceComparisonBox:
         self.log = pipeline.log
         self.mfr_id = str(record.get("MFR ID") or "").strip()
         self.color = _clean_color(record.get("Color"))
+        # Result of the last ensure_color(): True = the wanted colour is selected
+        # (or there is no colour choice), False = could not confirm it.
+        self.color_confirmed = True
 
     # ------------------------------------------------------------------ open
     async def open_offer_box(self, page, idx: int) -> bool:
@@ -551,11 +820,19 @@ class PriceComparisonBox:
 
     # ------------------------------------------------------------------ colour
     async def ensure_color(self, page, timeout=10000, threshold=COLOR_MATCH_THRESHOLD) -> bool:
+        """Select the Lumens colour in Google's product panel. Sets self.color_confirmed."""
         if not self.color:
+            self.color_confirmed = True
             return True
         if await self._variant_buttons(page):
-            return await self._ensure_color_variant(page, timeout, threshold)
-        return await self._ensure_color_legacy(page, timeout, threshold)
+            ok = await self._ensure_color_variant(page, timeout, threshold)
+        else:
+            has_box = await page.locator(COLOR_ROOT_SEL).count() > 0
+            # No colour selector at all = Google lists a single variant; the MFR ID
+            # check on the seller page is then what confirms the colour.
+            ok = await self._ensure_color_legacy(page, timeout, threshold) if has_box else True
+        self.color_confirmed = ok
+        return ok
 
     async def _variant_buttons(self, page):
         loc = page.locator(VARIANT_BTN_XPATH)
@@ -588,20 +865,17 @@ class PriceComparisonBox:
         return ""
 
     async def _ensure_color_variant(self, page, timeout: int, threshold: int) -> bool:
+        buttons = await self._variant_buttons(page)
+        labels = [label for label, _ in buttons]
+        best_label = best_color_label(self.color, labels, threshold)
+        if not best_label:
+            self.log("[color] no variant pill matched '%s' (options: %s)", self.color, labels[:12])
+            return False
         current = await self._selected_variant_label(page)
-        if current and fuzz.ratio(current.lower(), self.color.lower()) >= threshold:
+        if current and current.lower() == best_label.lower():
             self.log("[color] variant already selected: %s", current)
             return True
-        scored = []
-        for label, btn in await self._variant_buttons(page):
-            ratio = fuzz.ratio(label.lower(), self.color.lower())
-            if ratio >= threshold:
-                scored.append((ratio, label, btn))
-        if not scored:
-            self.log("[color] no variant pill matched >= %s for '%s'", threshold, self.color)
-            return False
-        scored.sort(key=lambda c: c[0], reverse=True)
-        _, best_label, best_btn = scored[0]
+        best_btn = next(btn for label, btn in buttons if label == best_label)
         try:
             await best_btn.scroll_into_view_if_needed()
             await best_btn.click(timeout=timeout)
@@ -640,31 +914,29 @@ class PriceComparisonBox:
                 current = (await sel.get_attribute("data-label")) or None
         except Exception:
             pass
-        if current and fuzz.ratio(current.lower().strip(), self.color.lower()) >= threshold:
-            self.log("[color] legacy already selected: %s", current)
-            return True
         swatches = page.locator(COLOR_SWATCH_SEL)
         try:
             await swatches.first.wait_for(state="attached", timeout=timeout)
         except Exception:
             self.log("[color] no labelled swatches for '%s'", self.color)
             return False
-        candidates = []
+        by_label = {}
         for i in range(await swatches.count()):
             sw = swatches.nth(i)
             try:
                 label = ((await sw.get_attribute("data-label")) or "").strip()
             except Exception:
                 continue
-            if not label:
-                continue
-            candidates.append((fuzz.ratio(label.lower(), self.color.lower()), label, sw))
-        candidates = [c for c in candidates if c[0] >= threshold]
-        if not candidates:
-            self.log("[color] no swatch fuzzy-matched >= %s for '%s'", threshold, self.color)
+            if label and label not in by_label:
+                by_label[label] = sw
+        best_label = best_color_label(self.color, list(by_label), threshold)
+        if not best_label:
+            self.log("[color] no swatch matched '%s' (options: %s)", self.color, list(by_label)[:12])
             return False
-        candidates.sort(key=lambda c: c[0], reverse=True)
-        _, best_label, best_swatch = candidates[0]
+        if current and current.strip().lower() == best_label.lower():
+            self.log("[color] legacy already selected: %s", current)
+            return True
+        best_swatch = by_label[best_label]
         try:
             await best_swatch.scroll_into_view_if_needed()
             await best_swatch.click()
@@ -732,10 +1004,32 @@ class PriceComparisonBox:
         except Exception as exc:
             self.log("[box] more-stores click failed: %s: %s", type(exc).__name__, exc)
         try:
-            return await page.evaluate(EXTRACT_OFFERS_JS)
+            offers = await page.evaluate(EXTRACT_OFFERS_JS)
         except Exception as exc:
             self.log("[box] offer extraction failed: %s: %s", type(exc).__name__, exc)
             return []
+        for o in offers:
+            o["color_confirmed"] = self.color_confirmed
+        return offers
+
+    async def close_offer_box(self, page) -> bool:
+        """Close the product panel so the next card can be opened without a new
+        Google search (each extra search is slow and raises the block risk)."""
+        for sel in ('div[role="dialog"] [aria-label="Close"]', '[aria-label="Close"]'):
+            try:
+                btn = page.locator(sel).first
+                if await btn.count() > 0 and await btn.is_visible():
+                    await btn.click(timeout=3000)
+                    await page.wait_for_timeout(500)
+                    return True
+            except Exception:
+                continue
+        try:
+            await page.keyboard.press("Escape")
+            await page.wait_for_timeout(500)
+            return True
+        except Exception:
+            return False
 
     # ------------------------------------------------------------------ Lumens check
     async def verify_lumens(self, raw_offers: list[dict]) -> bool:
@@ -820,6 +1114,10 @@ class CompetitorPipeline:
         self.sellers: dict[str, str] = {}
         self._seller_keys: dict[str, str] = {}
         self._blocked_hosts: dict[str, int] = {}
+        self._seller_sem: Optional[asyncio.Semaphore] = None
+        self._domain_sems: dict[str, asyncio.Semaphore] = {}
+        self._google_pause_until: float = 0.0
+        self._google_backoff_s: float = 0.0
 
         self._workers: list[asyncio.Task] = []
         self._initialized = False
@@ -850,6 +1148,8 @@ class CompetitorPipeline:
         self._captcha_lock = asyncio.Lock()
         self.queue = asyncio.Queue(maxsize=COMPETITOR_WORKERS * 2)
         self._blocked_hosts.clear()
+        self._seller_sem = asyncio.Semaphore(SELLER_CONCURRENCY)
+        self._domain_sems = {}
 
         self.sellers = {}
         for seller_url in self.seller_sites:
@@ -880,10 +1180,13 @@ class CompetitorPipeline:
 
     @staticmethod
     def _priced(rows: list) -> int:
-        return sum(1 for r in rows if r.get("Seller Page Price") not in ("", None))
+        """Confirmed prices only ('Review:' rows need a human check first)."""
+        return sum(1 for r in rows
+                   if r.get("Seller Page Price") not in ("", None) and r.get("Status") == STATUS_OK)
 
     # ------------------------------------------------------------------ CAPTCHA
-    async def _handle_captcha(self, page, reason: str = "") -> bool:
+    async def _handle_captcha(self, page, reason: str = "", solver=None) -> bool:
+
         if not self.captcha_api_key:
             self.log("[captcha] disabled (no API key); reason=%s", reason)
             return False
@@ -902,11 +1205,13 @@ class CompetitorPipeline:
             self.log("[captcha] solving #%s (product #%s) on %s [%s]",
                      self._captcha_solves, self._captcha_solves_this_product,
                      page.url[:120], reason)
-            token = await solve_captcha_playwright(
-                page,
-                api_key=self.captcha_api_key,
-                log=lambda m, *a: self.log(m, *a),
-            )
+            solve = solver or solve_captcha_playwright
+
+            token = await solve(
+            page,
+            api_key=self.captcha_api_key,
+            log=lambda m, *a: self.log(m, *a),
+        )
             self._captcha_cooldown_until = (
                 asyncio.get_event_loop().time() + CAPTCHA_COOLDOWN_SECONDS)
             return token is not None
@@ -1013,7 +1318,7 @@ class CompetitorPipeline:
             ]
             for btn in candidates:
                 try:
-                    if (await btn.count() > 0 and await btn.is_visible()
+                    if (await btn.count() > 0 and await btn.first.is_visible()
                             and await btn.is_enabled()):
                         await btn.click(timeout=5000)
                         self.log("[continue] clicked Continue")
@@ -1048,34 +1353,52 @@ class CompetitorPipeline:
                 continue  # mid-navigation
         return False
 
+
     async def _clear_challenges(self, page, host: str, settle: bool = True,
-                                max_rounds: int = 3) -> bool:
-        """Cloudflare checkbox -> (if that fails) 2Captcha API; 'don't refresh' ->
-        wait for Continue and click it. True when the page is free of challenges."""
+                                max_rounds: int = 4) -> bool:
         if settle:
             await page.wait_for_timeout(SELLER_INITIAL_SETTLE_MS)
         for rnd in range(max_rounds):
-            kind = await self._challenge_kind(page)
+            kind = await detect_challenge(page)
             if kind is None:
                 return True
             self.log("[challenge] %s on %s (round %s)", kind, page.url[:100], rnd + 1)
 
+            if kind == "blocked":                      # hard block: nothing to solve
+                return False
+
             if kind == "continue":
-                await self._wait_and_click_continue(page)
+                if not await wait_and_click_continue(page, self.log, max_wait_ms=CONTINUE_WAIT_MS):
+                    return False
+                continue
+
+            if kind == "presshold":
+                if not await solve_press_and_hold(page, self.log):
+                    return False
+                continue
+
+            if kind == "imagecaptcha":                 # Fastly "enter the characters in the image"
+                if not await self._handle_captcha(page, reason=f"image:{host}",
+                                                  solver=solve_image_captcha):
+                    return False
                 continue
 
             if kind == "cloudflare":
-                if await self._click_cloudflare_checkbox(page) \
-                        and await self._wait_challenge_gone(page):
-                    continue  # re-check from the top
-                self.log("[challenge] checkbox click did not clear it; trying CAPTCHA API")
+                if await clear_cloudflare(page, self.log):
+                    continue
+                self.log("[challenge] click did not clear Cloudflare; trying a 2Captcha token")
+                if not await self._handle_captcha(
+                        page, reason=f"cloudflare:{host}",
+                        solver=partial(solve_cloudflare_with_2captcha, proxy=CAPTCHA_PROXY)):
+                    return False
+                await page.wait_for_timeout(3000)
+                continue
 
+            # "captcha": Google /sorry/ or a visible reCAPTCHA
             if not await self._handle_captcha(page, reason=f"{kind}:{host}"):
                 return False
             await page.wait_for_timeout(3000)
-            await self._wait_challenge_gone(page)
-        return await self._challenge_kind(page) is None
-
+        return await detect_challenge(page) is None
     # ------------------------------------------------------------------ screenshots
     async def _screenshot(self, page, kind: str, host: str, mfr: str) -> str:
         try:
@@ -1086,6 +1409,26 @@ class CompetitorPipeline:
             return str(path)
         except Exception as exc:
             self.log("[screenshot] failed (%s): %s", kind, exc)
+            return ""
+
+    async def _google_screenshot(self, page, kind: str, record, query: str = "") -> str:
+        """Capture the Google Shopping page under today's structured screenshot folder."""
+        try:
+            folder = (
+                self.screenshot_dir / date.today().isoformat()
+                / "Google Shopping" / kind
+            )
+            folder.mkdir(parents=True, exist_ok=True)
+            identity = record.get("Lumnes Product Name") or record.get("MFR ID") or "item"
+            item_id = record.get("Lumens Item ID") or ""
+            path = folder / (
+                f"{_slug(identity)}_{_slug(item_id)}_{_slug(query, 40)}_"
+                f"{time.time_ns()}.png"
+            )
+            await page.screenshot(path=str(path), timeout=10000, full_page=True)
+            return str(path)
+        except Exception as exc:
+            self.log("[google screenshot] failed (%s): %s", kind, exc)
             return ""
 
     # ------------------------------------------------------------------ scheduling
@@ -1115,6 +1458,14 @@ class CompetitorPipeline:
             async with self.pending_lock:
                 self.pending.discard(product_url)
             raise
+    async def _install_hooks(self) -> None:
+        if getattr(self, "_hooks_installed", False):
+            return
+        self._hooks_installed = True
+        try:
+            await install_cf_interceptor(self.context)
+        except Exception as exc:
+            self.log("[cf-api] could not install Turnstile interceptor: %s", exc)
 
     # ------------------------------------------------------------------ worker
     async def _worker(self, worker_id, page) -> None:
@@ -1173,22 +1524,32 @@ class CompetitorPipeline:
         return row
 
     def _build_queries(self, record) -> list[str]:
+        """Query order (most to least likely to hit):
+          1. product name + MFR ID            (no brand)
+          2. brand + MFR ID
+          3. brand + MFR ID, alternate spelling ('SL2707AN')
+          4. brand + product name + MFR ID
+        Sellers rarely reuse Lumens' marketing name, but almost all carry the MFR ID."""
         name = str(record.get("Lumnes Product Name") or "").strip()
         mfr = str(record.get("MFR ID") or "").strip()
-        brand = str(record.get("Brand Name") or "").strip()
-        color = _clean_color(record.get("Color"))
-        queries = [
-            f"{name} {mfr}".strip(),
-            f"{name} {brand} {mfr}".strip(),
-            f"{name} {brand} {mfr} {color}".strip(),
-        ]
+        brand = clean_brand(record.get("Brand Name"))
+        variants = mfr_variants(mfr)
+        if not variants:
+            return [f"{brand} {name}".strip()] if (brand or name) else []
+
+        queries = [f"{name} {variants[0]}".strip()]          # NEW: first, no brand
+        queries.append(f"{brand} {variants[0]}".strip())
+        if len(variants) > 1:                                # 'SL 2707AN' -> also 'SL2707AN'
+            queries.append(f"{brand} {variants[1]}".strip())
+        queries.append(f"{brand} {name} {variants[0]}".strip())
+
         out, seen = [], set()
         for q in queries:
             if q and q not in seen:
                 seen.add(q)
                 out.append(q)
         return out
-
+    
     async def _process(self, page, record) -> list[dict]:
         name = str(record.get("Lumnes Product Name") or "").strip()
         mfr = str(record.get("MFR ID") or "").strip()
@@ -1206,23 +1567,36 @@ class CompetitorPipeline:
             "MFR ID": mfr,
             "Lumens URL": record.get("Lumnes Product Url") or "",
             "Lumens Price": lumens_price if lumens_price is not None else "",
+            "Lumens Color": color,
         }
+        google_screenshot = ""
 
         last_status_row: Optional[dict] = None
 
         for query in self._build_queries(record):
             search_url = GOOGLE_SHOPPING_URL.format(query=quote_plus(query))
-
             base["Search Query"] = query
 
-            cards,curr_url = await self._search(page, search_url)
-
+            try:
+                cards, curr_url = await self._search(page, search_url)
+            except RuntimeError as exc:
+                if "Google blocked" in str(exc):
+                    google_screenshot = await self._google_screenshot(
+                        page, "Blocked", record, query,
+                    )
+                raise
             base["Search URL"] = curr_url
-
             if not cards:
+                last_status_row = self._row(base, Status="No Google Shopping results for query")
                 continue
 
             result = await self._product_looping(page, search_url, cards, record, lumens_img)
+
+            if result["status"] != "no_match" and not google_screenshot:
+                google_screenshot = await self._google_screenshot(
+                    page, "Found", record, query,
+                )
+                base["Google Shopping Screenshot"] = google_screenshot
 
             if result["status"] == "no_match":
                 last_status_row = self._row(base, Status="No matching product on Google Shopping")
@@ -1243,7 +1617,7 @@ class CompetitorPipeline:
                 last_status_row = self._row(base, **{
                     "Match Method": method_txt,
                     "Matched Google Title": title_txt,
-                    "Status": "Matched on Google, but MFR ID not confirmed on the Lumens offer page",
+                    "Status": "Matched by image only, and MFR ID not confirmed on the Lumens offer page",
                 })
                 continue
 
@@ -1256,22 +1630,39 @@ class CompetitorPipeline:
                 })
                 continue
 
-            # status == "ok"
-            rows = []
+            # status == "ok": open all seller pages in parallel (bounded, one per domain)
             other = ", ".join(sorted(result["other_domains"]))
-            for url, o, host in result["seller_offers"]:
-                rows.append(await self._scrape_offer(
-                    base, url, o, host, mfr, lumens_price, other))
-            return rows
+            return list(await asyncio.gather(*[
+                self._scrape_offer_limited(base, url, o, host, mfr, lumens_price, other)
+                for url, o, host in result["seller_offers"]
+            ]))
 
+        if not google_screenshot:
+            google_screenshot = await self._google_screenshot(
+                page, "Found", record, base.get("Search Query", ""),
+            )
+        base["Google Shopping Screenshot"] = google_screenshot
         if last_status_row is not None:
+            last_status_row["Google Shopping Screenshot"] = google_screenshot
             return [last_status_row]
         return [self._row(base, Status="No matching product on Google Shopping")]
+
+    async def _scrape_offer_limited(self, base, url, offer, host, mfr, lumens_price, other) -> dict:
+        """_scrape_offer behind a global limit and a per-domain limit, so parallel tabs
+        never hit the same site at once (that is what triggers most seller blocks)."""
+        dom_sem = self._domain_sems.setdefault(host or "?", asyncio.Semaphore(SELLER_PER_DOMAIN))
+        async with self._seller_sem, dom_sem:
+            return await self._scrape_offer(base, url, offer, host, mfr, lumens_price, other)
 
     # ------------------------------------------------------------------ product_looping
     async def _product_looping(self, page, search_url: str, cards: list[dict],
                                record, lumens_img) -> dict:
-        """Walk the matched cards in order; stop at the first one that yields seller offers."""
+        """Open EVERY matched card and merge their seller offers.
+
+        Google often splits one product into several cards (different titles/prices
+        for the same MFR ID). Stopping at the first card lost the sellers listed under
+        the others, so offers are now collected from all matched cards and
+        de-duplicated by seller domain."""
         candidates = await self._find_matches(page, cards, record, lumens_img)
         if not candidates:
             return {"status": "no_match"}
@@ -1280,25 +1671,35 @@ class CompetitorPipeline:
         any_offers = False
         any_verified = False
         other_domains: set[str] = set()
-        last = candidates[0]
+        by_host: dict[str, tuple] = {}      # seller host -> (url, offer, host)
+        used_cards: list[dict] = []
 
         for i, m in enumerate(candidates):
-            last = m
-            # fresh results page between cards so the offer box starts clean
             if i > 0:
-                fresh_cards, _ = await self._search(page, search_url)
-                fresh = next((c for c in fresh_cards if c["pid"] == m["pid"]), None)
-                if not fresh:
-                    continue
-                m = {**m, "idx": fresh["idx"]}
-
-            raw_offers = await box.open_and_extract(page, m["idx"])
+                # Close the panel and open the next card on the same results page.
+                # Only if that fails, fall back to re-running the search.
+                await box.close_offer_box(page)
+                raw_offers = await box.open_and_extract(page, m["idx"])
+                print("Raw Offers : ",raw_offers)
+                
+                if not raw_offers:
+                    fresh_cards, _ = await self._search(page, search_url)
+                    fresh = next((c for c in fresh_cards if c["pid"] == m["pid"]), None)
+                    if not fresh:
+                        continue
+                    m = {**m, "idx": fresh["idx"]}
+                    raw_offers = await box.open_and_extract(page, m["idx"])
+            else:
+                raw_offers = await box.open_and_extract(page, m["idx"])
             if not raw_offers:
                 continue
 
-            if VERIFY_LUMENS:
+            # A title containing the MFR ID already identifies the product. Only an
+            # image-only match needs the Lumens offer page to confirm the MFR ID.
+            if VERIFY_LUMENS and m["method"] != "mfr_id":
                 if not await box.verify_lumens(raw_offers):
-                    self.log("[competitors] card not verified via Lumens page: %s", m["title"][:70])
+                    self.log("[competitors] image-only card not verified via Lumens page: %s",
+                             m["title"][:70])
                     continue
             any_verified = True
 
@@ -1309,15 +1710,20 @@ class CompetitorPipeline:
 
             seller_offers, od = await self._classify_offers(offers)
             other_domains |= od
-            if seller_offers:
-                return {
-                    "status": "ok", "seller_offers": seller_offers,
-                    "other_domains": other_domains,
-                    "method": m["method"], "title": m["title"][:300],
-                }
+            for url, o, host in seller_offers:
+                prev = by_host.get(host)
+                # Keep one offer per seller; prefer one whose colour was confirmed.
+                if prev is None or (not prev[1].get("color_confirmed")
+                                    and o.get("color_confirmed")):
+                    by_host[host] = (url, o, host)
+            used_cards.append(m)
 
-        method_txt = ", ".join(sorted({c["method"] for c in candidates}))
-        title_txt = " | ".join(c["title"] for c in candidates)[:300]
+        method_txt = ", ".join(sorted({c["method"] for c in (used_cards or candidates)}))
+        title_txt = " | ".join(c["title"] for c in (used_cards or candidates))[:300]
+        if by_host:
+            return {"status": "ok", "seller_offers": list(by_host.values()),
+                    "other_domains": other_domains - set(by_host),
+                    "method": method_txt, "title": title_txt}
         if VERIFY_LUMENS and not any_verified:
             status = "unverified"
         elif not any_offers:
@@ -1325,14 +1731,14 @@ class CompetitorPipeline:
         else:
             status = "no_seller"
         return {"status": status, "other_domains": other_domains,
-                "method": method_txt, "title": title_txt, "last": last}
+                "method": method_txt, "title": title_txt}
 
     # ------------------------------------------------------------------ seller matching
-    def _match_seller(self, host: str) -> Optional[str]:
-        for s in self.sellers:
-            if host == s or host.endswith("." + s):
-                return s
-        return None
+    # def _match_seller(self, host: str) -> Optional[str]:
+    #     for s in self.sellers:
+    #         if host == s or host.endswith("." + s):
+    #             return s
+    #     return None
 
     def _match_seller_by_name(self, context: str) -> Optional[str]:
         """Match an offer label ('Lighting Direct', 'foo.com') to the sellers sheet."""
@@ -1394,194 +1800,148 @@ class CompetitorPipeline:
                     "method": primary["method"],
                     "ctx_seller": seller_host,
                     "is_redirect": True,
+                    "color_confirmed": o.get("color_confirmed", True),
                 }
                 if not seller_host:
                     entry["unknown_context"] = ctx
                 out.setdefault(raw_href, entry)
                 continue
 
-            if not host:
-                continue
-            name_host = None if self._match_seller(host) else self._match_seller_by_name(ctx)
-            out.setdefault(url, {
-                "seller": o.get("seller") or ctx,
-                "url": url,
-                "google_price": o.get("google_price", ""),
-                "title": primary["title"],
-                "method": primary["method"],
-                "ctx_seller": name_host,
-                "is_redirect": False,
-            })
+            # if not host:
+            #     continue
+            # name_host = None if self._match_seller(host) else self._match_seller_by_name(ctx)
+            # out.setdefault(url, {
+            #     "seller": o.get("seller") or ctx,
+            #     "url": url,
+            #     "google_price": o.get("google_price", ""),
+            #     "title": primary["title"],
+            #     "method": primary["method"],
+            #     "ctx_seller": name_host,
+            #     "is_redirect": False,
+            #     "color_confirmed": o.get("color_confirmed", True),
+            # })
         return out
 
     async def _classify_offers(self, offers: dict):
         seller_offers, other_domains = [], set()
         for url, o in offers.items():
-            if o.get("is_redirect") and not o.get("ctx_seller"):
+            matched = o.get("ctx_seller")
+
+            # Redirect link with no label match: follow it and match the final host by name
+            if o.get("is_redirect") and not matched:
                 label = (o.get("unknown_context") or o.get("seller") or "").strip()
                 resolved = await self._resolve_redirect_host(url)
-                if resolved and self._match_seller(resolved):
-                    seller_offers.append((url, o, resolved))
+                matched = self._match_seller_by_name(resolved) if resolved else None
+                if not matched:
+                    self.log("[competitors] dropped redirect offer: label=%r resolved=%r",
+                             label, resolved)
+                    if label:
+                        other_domains.add(label)
                     continue
-                self.log("[competitors] dropped redirect offer: label=%r resolved=%r",
-                         label, resolved)
-                if label:
-                    other_domains.add(label)
-                continue
 
-            host = o.get("ctx_seller") or _host(url)
-            if self._match_seller(host):
-                seller_offers.append((url, o, host))
+            if matched:
+                seller_offers.append((url, o, matched))
             else:
+                host = _host(url)
                 self.log("[competitors] offer host not in sellers sheet: %s", host)
                 other_domains.add(host)
         return seller_offers, other_domains
 
     # ------------------------------------------------------------------ google results
 
+    async def _google_wait_if_paused(self) -> None:
+        loop = asyncio.get_event_loop()
+        wait = self._google_pause_until - loop.time()
+        if wait > 0:
+            self.log("[google] backing off %.0fs after a block", wait)
+            await asyncio.sleep(wait)
+
+    def _google_blocked(self) -> None:
+        """Pause every worker's Google requests; doubles on consecutive blocks."""
+        self._google_backoff_s = min(
+            max(GOOGLE_BACKOFF_START_S, self._google_backoff_s * 2), GOOGLE_BACKOFF_MAX_S)
+        self._google_pause_until = asyncio.get_event_loop().time() + self._google_backoff_s
+        self.log("[google] blocked; pausing Google requests for %.0fs", self._google_backoff_s)
+
     async def _search(self, page, url: str) -> tuple[list[dict], str]:
-        await asyncio.sleep(random.uniform(1.5, 3.5))          # gentler pacing
+        await self._google_wait_if_paused()
+        await asyncio.sleep(random.uniform(1.5, 3.5))          # gentle pacing
 
-        await page.goto(url, wait_until="networkidle", timeout=45000)
-
-        await self._wait_out_google_interstitial(page)
+        # domcontentloaded + waiting for the cards themselves. 'networkidle' never
+        # settles on Google (background requests) and cost up to 45 s per search.
+        await page.goto(url, wait_until="domcontentloaded", timeout=45000)
+        if not await self._wait_out_google_interstitial(page):
+            self._google_blocked()
+            raise RuntimeError("Google blocked the search (interstitial did not clear)")
 
         if await is_captcha_page(page):
             if not await self._handle_captcha(page, reason="google-search"):
-                raise RuntimeError("Google CAPTCHA could not be solved")
+                self._google_blocked()
+                raise RuntimeError("Google blocked the search (will retry on next run)")
             await page.wait_for_timeout(3000)
-            await self._wait_out_google_interstitial(page)
+            if not await self._wait_out_google_interstitial(page):
+                self._google_blocked()
+                raise RuntimeError("Google blocked the search (interstitial did not clear)")
             if await is_captcha_page(page):
-                raise RuntimeError("Google still shows CAPTCHA after solve")
+                self._google_blocked()
+                raise RuntimeError("Google still blocked after challenge (will retry on next run)")
+        self._google_backoff_s = 0.0
 
-        # Force Shopping view deterministically via the udm=28 param we kept;
-        # only click the tab as a fallback.
-
+        # The URL already opens the Shopping vertical (udm=28). The tab click is only
+        # a fallback for when Google ignores the parameter.
+        card_sel = "div[data-sokoban-container], product-viewer-entrypoint"
         try:
-            await page.get_by_role("link", name="Shopping", exact=True).click(timeout=5000)
-
-            await page.wait_for_selector(
-                "div[data-sokoban-container], product-viewer-entrypoint",
-                timeout=15000,
-            )
+            await page.wait_for_selector(card_sel, timeout=15000)
         except Exception:
             try:
                 await page.get_by_role("link", name="Shopping", exact=True).click(timeout=5000)
-                await page.wait_for_selector(
-                    "div[data-sokoban-container], product-viewer-entrypoint",
-                    timeout=15000,
-                )
+                await page.wait_for_selector(card_sel, timeout=15000)
             except Exception:
-                print("Shopping not clicked; relying on udm=28 param in URL")
+                self.log("[google] no Shopping cards for %s", page.url[:120])
                 return [], page.url
-        # try:
-        #     await page.wait_for_selector(
-        #         "div[data-sokoban-container], product-viewer-entrypoint",
-        #         timeout=15000,
-        #     )
-        # except Exception:
-        #     try:
-        #         await page.get_by_role("link", name="Shopping", exact=True).click(timeout=5000)
-        #         await page.wait_for_selector(
-        #             "div[data-sokoban-container], product-viewer-entrypoint",
-        #             timeout=15000,
-        #         )
-        #     except Exception:
-        #         return [], page.url
 
-        # Scroll until card count stabilises (not fixed timeouts)
+        # Scroll until the card count stops growing
         last = -1
-
         for _ in range(12):
             await page.evaluate("window.scrollBy(0, window.innerHeight)")
             await page.wait_for_timeout(600)
-            n = await page.evaluate("document.querySelectorAll('div[data-sokoban-container]').length")
+            n = await page.evaluate(
+                "document.querySelectorAll('product-viewer-entrypoint').length")
             if n == last and n > 0:
                 break
             last = n
-
-        await page.wait_for_timeout(800)
+        await page.wait_for_timeout(500)
 
         cards = await page.evaluate(EXTRACT_CARDS_JS)
-
-        # Deduplicate + stable sort so A→B→A becomes A→A→A
-        seen, stable = set(), []
-        for c in cards:
-            key = c.get("product_id") or c.get("link") or c.get("title")
-            if key and key not in seen:
-                seen.add(key)
-                stable.append(c)
-
-        return stable, page.url
-
-    # async def _search(self, page, url: str) -> list[dict]:
-
-    #     await asyncio.sleep(random.uniform(0.5, 2.0))
-    #     await page.goto(url, wait_until="domcontentloaded", timeout=45000)
-
-    #     await self._wait_out_google_interstitial(page)
-
-    #     if await is_captcha_page(page):
-    #         if not await self._handle_captcha(page, reason="google-search"):
-    #             raise RuntimeError("Google CAPTCHA could not be solved")
-    #         await page.wait_for_timeout(3000)
-    #         await self._wait_out_google_interstitial(page)
-    #         if await is_captcha_page(page):
-    #             raise RuntimeError("Google still shows CAPTCHA after solve")
-    #     try:
-    #         await page.wait_for_selector("//span[contains(text(),'Shopping')]//ancestor::a[@data-hveid and @tabindex]", timeout=5000).click()
-    #     except Exception:
-    #         pass
-    #     try:
-    #         await page.wait_for_selector("product-viewer-entrypoint", timeout=20000)
-    #     except Exception:
-    #         return []
-
-    #     await scroll_to_bottom(page, smooth=True)
-    #     await page.wait_for_timeout(1500)
-    #     await scroll_to_bottom(page, smooth=False)
-    #     await page.wait_for_timeout(1000)
-    #     return await page.evaluate(EXTRACT_CARDS_JS) , page.current_url
+        # Dedupe on Google's product id ('pid'). The old key ('product_id'/'link')
+        # does not exist in the extracted data, so it fell back to the title and
+        # silently DROPPED every card whose title selector came back empty.
+        return dedupe_cards(cards), page.url
 
     # ------------------------------------------------------------------ card matching
     async def _find_matches(self, page, cards: list[dict], record, lumens_img) -> list[dict]:
-        """First 10 cards, in page order. Match = MFR ID in title, else image IDENTICAL/SIMILAR."""
+        """First N cards, in page order.
+
+        Match rule (strongest first):
+          1. "mfr_id": the MFR ID (any spelling: 'SL 2707AN' / 'SL2707AN') is in the card text.
+          2. "image":  the card image is IDENTICAL/SIMILAR to the Lumens image.
+        Image-only matches are verified later through the Lumens offer page.
+        (Fixes a crash: `has_mfr` used to be read before it was assigned for cards
+        that mentioned Lumens, which failed the whole product.)"""
         mfr = str(record.get("MFR ID") or "").strip()
-        name = str(record.get("Lumnes Product Name") or "").strip()
 
         products_to_check = cards[:MAX_PRODUCTS_TO_CHECK]
         self.log("[competitors] checking first %s of %s Google Shopping cards",
                  len(products_to_check), len(cards))
 
-        matches = []    
-        
+        matches = []
         for c in products_to_check:
             text = c.get("text") or ""
-            # title = (c.get("title") or "").strip()
-            
-            # if not title:
             lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-            title = lines[0] if lines else ""
-            check_lumen = any("lumens" in ln.lower() for ln in lines)
-            if check_lumen:
-                image_match = bool(await self._image_hit(c, lumens_img))
-                if image_match:
-                    matches.append({
-                                    **c,
-                                    "title": title or c.get("title", ""),
-                                    "method": "mfr_id" if has_mfr else "image",
-                                })
-                    continue
-                # title = max(
-                #     lines,
-                #     key=lambda ln: fuzz.token_sort_ratio(name.casefold(), ln.casefold()),
-                #     default="",
-                # )
+            title = (c.get("title") or "").strip() or (lines[0] if lines else "")
 
-            has_mfr = bool(mfr) and (mfr in title or _contains(title, mfr))
-            
+            has_mfr = bool(mfr) and card_has_mfr(text + " " + title, mfr)
             image_match = False
-
             if not has_mfr and lumens_img:
                 image_match = bool(await self._image_hit(c, lumens_img))
 
@@ -1589,11 +1949,10 @@ class CompetitorPipeline:
                 self.log("[competitors] no MFR-title or image match for card: %s", title[:80])
                 continue
 
-            matches.append({
-                **c,
-                "title": title or c.get("title", ""),
-                "method": "mfr_id" if has_mfr else "image",
-            })
+            matches.append({**c, "title": title, "method": "mfr_id" if has_mfr else "image"})
+
+        # MFR-ID matches first: they are certain; image matches are fallbacks.
+        matches.sort(key=lambda m: 0 if m["method"] == "mfr_id" else 1)
 
         self.log("[competitors] %s matching card(s): %s", len(matches),
                  " | ".join(f'{m["title"][:45]} [{m["method"]}]' for m in matches[:5]))
@@ -1687,6 +2046,7 @@ class CompetitorPipeline:
                 "Seller URL": url,
                 "Google Listed Price": _to_float(offer["google_price"]) or "",
                 "Other Domains Offered": other_domains,
+                "Colour Confirmed On Google": "Yes" if offer.get("color_confirmed", True) else "No",
             },
         )
 
@@ -1715,7 +2075,9 @@ class CompetitorPipeline:
     async def _scrape_in_tab(self, tab, row, url, host, is_redirect, mfr, lumens_price) -> dict:
         started = time.monotonic()
         try:
-            await tab.goto(url, wait_until="domcontentloaded", timeout=PAGE_OPEN_TIMEOUT_MS)
+            # await tab.goto(url, wait_until="domcontentloaded", timeout=PAGE_OPEN_TIMEOUT_MS)
+            await tab.goto(url, wait_until="domcontentloaded", timeout=PAGE_OPEN_TIMEOUT_MS,
+                           referer="https://www.google.com/" if is_redirect else None)
         except PlaywrightTimeoutError:
             self.log("[seller] navigation timed out; checking the partially loaded page: %s",
                      tab.url[:120])
@@ -1817,7 +2179,11 @@ class CompetitorPipeline:
         row["Price Source"] = info["source"]
         if lumens_price is not None:
             row["Price Diff (Seller - Lumens)"] = round(info["price"] - lumens_price, 2)
-        row["Status"] = "OK" if info["mfr_on_page"] else "OK (MFR ID not seen on page - verify)"
+        row["Status"] = row_status(
+            mfr_on_page=info["mfr_on_page"],
+            color_confirmed=row.get("Colour Confirmed On Google") != "No",
+            price_confidence=info["confidence"],
+        )
         return row
 
     async def _read_seller_page(self, page, mfr: str) -> dict:
@@ -1827,35 +2193,70 @@ class CompetitorPipeline:
         )
         scripts = await page.evaluate(JSON_SCRIPTS_JS)
         ld = [s["text"] for s in scripts if s.get("type") == "application/ld+json"]
+        mfr_on_page = (
+            card_has_mfr(body, mfr)
+            or _contains(page.url, mfr)
+            or any(_contains(t, mfr) for t in ld)
+        )
 
-        # 1) JSON-LD (prefers the product matching the MFR ID)
-        price, _cur = _price_from_jsonld(ld, mfr)
-        source = "json-ld" if price is not None else None
+        # 1) JSON-LD: offer carrying our MFR ID, else the URL's variant, else the only price
+        jl = _price_from_jsonld(ld, mfr, page.url)
+        price, confidence = jl["price"], "high"
+        source = f"json-ld:{jl['match']}" if price is not None else None
+        ambiguous = jl["match"] == "ambiguous"
 
-        # 2) meta tags -> 3) [data-price] -> 4) class*=price (struck-through excluded)
+        # 2) meta / itemprop / data-price. META_PRICE_JS also ends with a class*=price scan;
+        #    that result is kept only as a late fallback.
+        class_price = None
         if price is None:
             meta = await page.evaluate(META_PRICE_JS)
             if meta:
-                price = _to_float(meta["value"])
-                source = meta["source"] if price is not None else None
+                v = _to_float(meta["value"])
+                if v is not None:
+                    if meta["source"].startswith("dom:"):
+                        class_price = v
+                    else:
+                        price, source = v, meta["source"]
+                        confidence = "ambiguous" if ambiguous else "medium"
 
-        # 5) last resort: recursive walk over every JSON script
-        if price is None:
+        # 3) what the shopper actually sees next to the Add-to-cart button
+        buybox = None
+        try:
+            bb = await page.evaluate(BUYBOX_PRICE_JS)
+            buybox = _to_float(bb["value"]) if bb else None
+        except Exception:
+            pass
+
+        if price is not None:
+            if buybox is not None and abs(price - buybox) > 0.009:
+                self.log("[price] structured %s (%s) differs from visible %s; using visible",
+                         price, source, buybox)
+                source = f"dom:buybox (structured {source} said {price})"
+                price, confidence = buybox, "mismatch"
+            elif buybox is not None:
+                confidence = "high"                      # structured data and page agree
+            elif not price_on_page(price, body):
+                confidence = "unseen"                    # not shown anywhere on the page
+        elif buybox is not None:
+            price, source = buybox, "dom:buybox"
+            confidence = "medium" if mfr_on_page else "low"
+        elif class_price is not None:
+            price, source, confidence = class_price, "dom:class*=price", "low"
+        else:
             cand = _pick_json_price(
                 extract_prices_from_json([s["text"] for s in scripts]), mfr)
             if cand:
                 price = cand["price"]
                 source = f"json-walk:{cand['key']}"
+                confidence = "medium" if _contains(cand["context"], mfr) else "low"
+                if not price_on_page(price, body):
+                    confidence = "unseen"
 
         low = (title + " " + body[:600]).lower()
         blocked = price is None and any(m in low for m in BLOCK_MARKERS)
-        mfr_on_page = (
-            _contains(body, mfr)
-            or _contains(page.url, mfr)
-            or any(_contains(t, mfr) for t in ld)
-        )
-        return {"price": price, "source": source, "blocked": blocked, "mfr_on_page": mfr_on_page}
-
+        return {"price": price, "source": source, "blocked": blocked,
+                "mfr_on_page": mfr_on_page, "confidence": confidence}
+    
     # ------------------------------------------------------------------ lifecycle
     async def reassign_pages(self, extra_pages: list) -> None:
         self._require_ready()
@@ -1900,26 +2301,43 @@ class CompetitorPipeline:
         sm = wb.create_sheet("Summary")
         sm_cols = [
             "Lumens Product Name", "MFR ID", "Lumens URL", "Lumens Price",
-            "Seller URLs Found", "Prices Found", "Lowest Seller Price",
-            "Lowest Seller", "Status",
+            "Seller URLs Found", "Confirmed Prices (OK)", "Needs Review", "Blocked",
+            "Lowest Confirmed Price", "Lowest Confirmed Seller", "Status",
         ]
         sm.append(sm_cols)
         by_product: dict[str, list[dict]] = {}
         for r in rows:
             by_product.setdefault(r.get("Lumens URL", ""), []).append(r)
         for url, rs in by_product.items():
-            priced = [r for r in rs if isinstance(r.get("Seller Page Price"), (int, float))]
-            low = min(priced, key=lambda r: r["Seller Page Price"]) if priced else None
+            ok = [r for r in rs if r.get("Status") == STATUS_OK
+                  and isinstance(r.get("Seller Page Price"), (int, float))]
+            review = [r for r in rs if str(r.get("Status", "")).startswith(REVIEW_PREFIX)]
+            blocked = [r for r in rs if is_blocked_row(r)]
+            low = min(ok, key=lambda r: r["Seller Page Price"]) if ok else None
             seller_rows = [r for r in rs if r.get("Seller URL")]
-            status = "Priced" if priced else rs[0].get("Status", "")
+            if ok:
+                status = "Priced"
+            elif review:
+                status = "Needs review"
+            else:
+                status = rs[0].get("Status", "")
             sm.append([
                 rs[0].get("Lumens Product Name", ""), rs[0].get("MFR ID", ""), url,
-                rs[0].get("Lumens Price", ""), len(seller_rows), len(priced),
-                low["Seller Page Price"] if low else "",
+                rs[0].get("Lumens Price", ""), len(seller_rows), len(ok), len(review),
+                len(blocked), low["Seller Page Price"] if low else "",
                 low["Seller Domain"] if low else "", status,
             ])
 
-        for sheet, width in ((ws, 22), (sm, 24)):
+        # Blocked seller pages, for a later retry or a manual check
+        bl = wb.create_sheet("Blocked - Retry")
+        bl_cols = ["MFR ID", "Lumens Product Name", "Seller", "Seller Domain",
+                   "Seller URL", "Final URL", "Google Listed Price", "Status", "Screenshot"]
+        bl.append(bl_cols)
+        for r in rows:
+            if is_blocked_row(r):
+                bl.append([r.get(c, "") for c in bl_cols])
+
+        for sheet, width in ((ws, 22), (sm, 24), (bl, 24)):
             for cell in sheet[1]:
                 cell.font = Font(bold=True)
             sheet.freeze_panes = "A2"

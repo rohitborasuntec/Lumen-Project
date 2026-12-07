@@ -76,22 +76,36 @@ GET_CALLBACK_JS = r"""
 
 DETECT_CAPTCHA_JS = r"""
 () => {
+    const vis = (el) => {
+        const r = el.getBoundingClientRect();
+        const cs = getComputedStyle(el);
+        return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none';
+    };
+
+    // Google /sorry/ page
     if (document.querySelector('form#captcha-form')) return true;
-    
-    const iframe = document.querySelector('iframe[src*="recaptcha"]');
-    if (iframe) {
-        const rect = iframe.getBoundingClientRect();
-        if (rect.width > 0 && rect.height > 0) return true;
+
+    // A VISIBLE challenge iframe. The v3 / invisible badge is also a visible iframe
+    // (size=invisible), so it must not count; otherwise every site that loads
+    // reCAPTCHA looks "blocked".
+    for (const f of document.querySelectorAll('iframe[src*="recaptcha"]')) {
+        const src = f.src || '';
+        if (src.includes('size=invisible')) continue;
+        if (!vis(f)) continue;
+        if (src.includes('/bframe')) return true;
+        if (f.getBoundingClientRect().width >= 200) return true;
     }
-    
-    if (document.querySelector('#recaptcha, [data-sitekey]')) return true;
-    
-    const body = (document.body && document.body.innerText || '').slice(0, 4000).toLowerCase();
+
+    // Text markers only count on short, interstitial-sized pages. A product page that
+    // mentions 'verify you are human' in a footer or form is not a challenge.
+    const body = (document.body && document.body.innerText || '');
+    if (body.length > 2000) return false;
+    const low = body.slice(0, 4000).toLowerCase();
     return (
-        body.includes('unusual traffic') ||
-        body.includes('solve the captcha') ||
-        body.includes('are you a robot') ||
-        body.includes('verify you are human')
+        low.includes('unusual traffic') ||
+        low.includes('solve the captcha') ||
+        low.includes('are you a robot') ||
+        low.includes('verify you are human')
     );
 }
 """
@@ -272,7 +286,7 @@ async def _inject_turnstile_token(page: Page, token: str, log: Callable[..., Non
             }
 
             // Fallback: submit parent form if available
-            const form = widget ? widget.closest('form') : document.querySelector('form');
+            const form = widget ? widget.closest('form') : null;
             if (form) {
                 form.submit();
                 return 'form';
@@ -302,7 +316,7 @@ async def _inject_recaptcha_token(page: Page, token: str, log: Callable[..., Non
     log("[captcha] Attempting to submit the CAPTCHA form directly...")
     submitted = await page.evaluate("""
         () => {
-            const form = document.querySelector('form');
+            const form = document.querySelector('form#captcha-form');
             if (form) {
                 let input = document.querySelector('input[name="g-recaptcha-response"]');
                 if (!input) {

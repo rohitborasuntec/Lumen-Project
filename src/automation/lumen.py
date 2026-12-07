@@ -34,15 +34,16 @@ from src.automation.competitor_pipeline import CompetitorPipeline
 from src.logging import logger
 from src.commons import (
     append_product, build_master, find_latest, limit_current_products, load_links,
-    links_file_name, load_product_urls, out_path, overwrite_links, products_file_name,
-    reset_current_products,
+    links_file_name, load_completed_lumen_item_ids, load_product_urls, out_path,
+    overwrite_links, products_file_name, reset_current_products,
+    save_completed_lumen_item_id,
 )
 
 
 RESTART_EVERY = 50
 PRODUCT_WORKERS = 3
 QUEUE_SIZE = PRODUCT_WORKERS * 2
-MAX_LINKS_PER_BRAND = 1
+MAX_LINKS_PER_BRAND = 2
 LINK_SCHEMA = "product-cards-v1"
 LINKS_STATUS = "Lumen Links Status"
 PRODUCTS_STATUS = "Lumen Product Status"
@@ -337,6 +338,11 @@ class Lumen:
                 normalized.setdefault("Status", "NA")
                 yield normalized
 
+    @staticmethod
+    def _lumen_item_id(product) -> str:
+        item_id = product.get("id")
+        return str(item_id).strip() if item_id is not None else ""
+
     async def _fetch_page_products(
         self, link: str, page_number: int, brand_name: str, page=None,
     ):
@@ -436,6 +442,7 @@ class Lumen:
         brand_name = row[BRAND_COL]
         link = row[LINK_COL]
         raw_links = load_links(brand_name)
+        completed_item_ids = load_completed_lumen_item_ids()
         filtered_links_status = (
             f"Completed ({LINK_SCHEMA}; brand-filtered: {str(brand_name).strip()}; "
             f"date: {date.today().isoformat()})"
@@ -450,8 +457,8 @@ class Lumen:
             if not product_url or product_url in seen_urls:
                 continue
             seen_urls.add(product_url)
-            if len(link_products) == MAX_LINKS_PER_BRAND:
-                break
+            if self._lumen_item_id(product) in completed_item_ids:
+                product["Status"] = "Completed"
             link_products.append(product)
         self.product_names.update({
             product["url"]: product["name"]
@@ -477,14 +484,20 @@ class Lumen:
         write_lock = asyncio.Lock()
         queue = asyncio.Queue(maxsize=QUEUE_SIZE)
         product_queue_done = asyncio.Event()
-        link_status = str(self.df.at[index, LINKS_STATUS]).strip()
-        links_done = (
-            (
-                link_status == filtered_links_status
-                and find_latest("JSON", links_file_name(brand_name)) is not None
+
+        def has_enough_candidates(extra=0):
+            unfinished = sum(
+                1 for product in link_products
+                if product.get("Status") != "Completed"
+                and not str(product.get("Status", "")).startswith("Skipped - ")
+                and self._lumen_item_id(product) not in completed_item_ids
+                and urljoin("https://www.lumens.com/", str(product.get("url", ""))) not in done_urls
             )
-            or len(link_products) >= MAX_LINKS_PER_BRAND
-        )
+            return len(current_product_urls) + unfinished + extra >= MAX_LINKS_PER_BRAND
+
+        # A previous links-complete marker cannot rule out newly discoverable
+        # products when its saved item IDs are already complete.
+        links_done = has_enough_candidates()
 
         if raw_links != link_products:
             overwrite_links(brand_name, link_products)
@@ -511,7 +524,7 @@ class Lumen:
                                 "Lumnes Product Image Url": product.get("image"),
                                 "Lumens Product Price": None,
                                 "Lumens BSR rank": rank,
-                                "MFR ID": product.get("id"),
+                                "MFR ID": None,
                             }),
                             product, link_products, brand_name, write_lock,
                         )
@@ -519,8 +532,16 @@ class Lumen:
 
                     already_done = False
                     async with write_lock:
-                        if product.get("Status") == "Completed" or lumens_url in done_urls:
+                        item_id = self._lumen_item_id(product)
+                        if (
+                            product.get("Status") == "Completed"
+                            or lumens_url in done_urls
+                            or item_id in completed_item_ids
+                        ):
                             product["Status"] = "Completed"
+                            if item_id:
+                                completed_item_ids.add(item_id)
+                                save_completed_lumen_item_id(item_id, brand_name, lumens_url)
                             overwrite_links(brand_name, link_products)
                             already_done = True
                         elif len(current_product_urls) + len(reserved_urls) >= MAX_LINKS_PER_BRAND:
@@ -556,6 +577,13 @@ class Lumen:
                                 "Completed" if saved or lumens_url in done_urls
                                 else f"Skipped - {MAX_LINKS_PER_BRAND} product limit"
                             )
+                            if product["Status"] == "Completed":
+                                item_id = self._lumen_item_id(product)
+                                if item_id:
+                                    completed_item_ids.add(item_id)
+                                    save_completed_lumen_item_id(
+                                        item_id, brand_name, lumens_url,
+                                    )
                             reserved_urls.discard(lumens_url)
                             overwrite_links(brand_name, link_products)
                         if product.get("Status") == "Completed":
@@ -583,13 +611,24 @@ class Lumen:
             nonlocal links_done
 
             async def queue_existing_products():
-                changed = False
                 for rank, product in enumerate(link_products, start=1):
                     lumens_url = urljoin("https://www.lumens.com/", product["url"])
-                    if product.get("Status") == "Completed" or lumens_url in done_urls:
-                        if product.get("Status") != "Completed":
+                    async with write_lock:
+                        item_id = self._lumen_item_id(product)
+                        already_done = (
+                            product.get("Status") == "Completed"
+                            or lumens_url in done_urls
+                            or item_id in completed_item_ids
+                        )
+                        if already_done:
                             product["Status"] = "Completed"
-                            changed = True
+                            if item_id:
+                                completed_item_ids.add(item_id)
+                                save_completed_lumen_item_id(
+                                    item_id, brand_name, lumens_url,
+                                )
+                            overwrite_links(brand_name, link_products)
+                    if already_done:
                         saved_record = saved_records.get(lumens_url)
                         if saved_record:
                             await self.competitor.schedule(
@@ -597,8 +636,6 @@ class Lumen:
                             )
                         continue
                     await queue.put((rank, product))
-                if changed:
-                    overwrite_links(brand_name, link_products)
 
             if links_done:
                 await queue_existing_products()
@@ -627,31 +664,38 @@ class Lumen:
                     break
 
                 new_products = []
+                new_eligible_count = 0
                 for product in products:
+                    if has_enough_candidates(new_eligible_count):
+                        break
                     product_url = urljoin(
                         "https://www.lumens.com/", str(product.get("url", "")),
                     )
                     if not product_url or product_url in seen_urls:
                         continue
-                    if len(link_products) >= MAX_LINKS_PER_BRAND:
-                        break
                     seen_urls.add(product_url)
                     product["url"] = product_url
-                    product["Status"] = "NA"
+                    item_id = self._lumen_item_id(product)
+                    product["Status"] = (
+                        "Completed" if item_id in completed_item_ids else "NA"
+                    )
                     product["_page"] = page_number
                     new_products.append(product)
+                    if product["Status"] != "Completed" and product_url not in done_urls:
+                        new_eligible_count += 1
 
                 if new_products:
                     link_products.extend(new_products)
                     overwrite_links(brand_name, link_products)
                     first_rank = len(link_products) - len(new_products) + 1
                     for offset, product in enumerate(new_products):
-                        await queue.put((first_rank + offset, product))
+                        if product.get("Status") != "Completed":
+                            await queue.put((first_rank + offset, product))
                 logger.info(
                     "[%s] page %s: %s products (%s new)",
                     brand_name, page_number, len(products), len(new_products),
                 )
-                if len(link_products) >= MAX_LINKS_PER_BRAND:
+                if has_enough_candidates():
                     links_done = True
                     self.set_status(index, LINKS_STATUS, filtered_links_status)
                     break
