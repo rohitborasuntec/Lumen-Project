@@ -10,6 +10,7 @@ detect_challenge(page) returns one of:
     "cloudflare"  Cloudflare "Just a moment..." / Turnstile "Verify you are human"
     "blocked"     hard block page (Cloudflare 1020, Akamai "Access Denied") - nothing to solve
     "imagecaptcha" "Enter the characters seen in the image" (Fastly and similar)
+    "slider"      "Slide right to secure your access" (Neiman Marcus and similar)
     "captcha"     Google /sorry/ or a VISIBLE reCAPTCHA challenge
     None          normal page
 
@@ -22,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import math
 import os
 import random
 import re
@@ -58,6 +60,16 @@ HARD_BLOCK_MARKERS = (
 )
 CF_IFRAME_SEL = ('iframe[src*="challenges.cloudflare.com"], '
                  'iframe[title*="Cloudflare" i], iframe[title*="challenge" i]')
+
+SLIDER_MARKERS = ("slide right to", "slide to verify", "slide to unlock", "slide to continue",
+                  "drag the slider", "slide the slider")
+# The widget text can live in an iframe, so the surrounding page text counts too.
+SLIDER_PAGE_MARKERS = ("why is this step needed",
+                       "we detected unusual activity from your device or network")
+SLIDER_LABEL_RE = re.compile(r"slide\s+(?:right|to|the)|drag\s+the\s+slider", re.I)
+SLIDER_CANDIDATES_SEL = ('[role="slider"], [draggable="true"], button, [role="button"], '
+                         '[class*="slider" i], [class*="handle" i], [class*="thumb" i], '
+                         '[class*="knob" i], [class*="drag" i], [class*="slide" i]')
 
 IMAGE_CAPTCHA_MARKERS = (
     "enter the characters seen in the image",
@@ -165,6 +177,9 @@ async def detect_challenge(page) -> Optional[str]:
             return "continue"
         if probe.get("px") or any(m in text for m in PX_MARKERS):
             return "presshold"
+        if (any(m in text for m in SLIDER_MARKERS)
+                or all(m in text for m in SLIDER_PAGE_MARKERS)):
+            return "slider"
         if any(m in text or m in title for m in HARD_BLOCK_MARKERS):
             return "blocked"
         if any(m in text for m in IMAGE_CAPTCHA_MARKERS):
@@ -641,3 +656,143 @@ def attach_failure_logger(page, log: Callable[..., None], everything: bool = Fal
         except Exception:
             pass
     page.on("requestfailed", _on_failed)
+
+
+# --------------------------------------------------------------------------- slider ("Slide right to ...")
+async def _find_slider(page) -> Optional[dict]:
+    """Locate the draggable handle and the x where it must end, in MAIN-viewport coordinates.
+
+    Anchor = the instruction text ("Slide right to secure your access"), searched in every frame.
+    Handle = the left-most button-sized element in the band just below that text.
+    End    = the right-most such element on the same row (the greyed target button), else the
+             far end of the nearest track-like ancestor."""
+    for frame in page.frames:
+        try:
+            label = frame.get_by_text(SLIDER_LABEL_RE).first
+            if not (await label.count() > 0 and await label.is_visible()):
+                continue
+            lb = await label.bounding_box()
+        except Exception:
+            continue
+        if not lb:
+            continue
+        top, bottom = lb["y"] + lb["height"] - 4, lb["y"] + lb["height"] + 140
+
+        cands = []
+        loc = frame.locator(SLIDER_CANDIDATES_SEL)
+        try:
+            n = min(await loc.count(), 80)
+        except Exception:
+            continue
+        for i in range(n):
+            el = loc.nth(i)
+            try:
+                if not await el.is_visible():
+                    continue
+                b = await el.bounding_box()
+            except Exception:
+                continue
+            if not b or not (22 <= b["width"] <= 120 and 18 <= b["height"] <= 80):
+                continue
+            if not (top <= b["y"] + b["height"] / 2 <= bottom):
+                continue
+            cands.append((b, el))
+        if not cands:
+            continue
+
+        cands.sort(key=lambda c: c[0]["x"])
+        handle, handle_el = cands[0]
+        hy = handle["y"] + handle["height"] / 2
+        same_row = [b for b, _ in cands if abs(b["y"] + b["height"] / 2 - hy) < 12]
+        if len(same_row) > 1 and same_row[-1]["x"] - handle["x"] > handle["width"] * 1.5:
+            end_x = same_row[-1]["x"] + same_row[-1]["width"] / 2
+        else:
+            end_x = None
+            try:
+                track = await handle_el.evaluate(
+                    """el => { const hr = el.getBoundingClientRect();
+                               let n = el.parentElement;
+                               for (let i = 0; i < 4 && n; i++, n = n.parentElement) {
+                                 const r = n.getBoundingClientRect();
+                                 if (r.width >= hr.width * 3 && r.height <= hr.height * 2.5)
+                                   return { left: hr.left, right: r.right };
+                               } return null; }""")
+                if track:        # frame-local -> main-viewport offset
+                    end_x = track["right"] + (handle["x"] - track["left"]) - handle["width"] / 2
+            except Exception:
+                pass
+            if end_x is None:
+                continue
+        return {"handle": handle, "end_x": end_x}
+    return None
+
+
+async def _wait_for_slider(page, timeout_ms: int) -> Optional[dict]:
+    loop = asyncio.get_event_loop()
+    deadline = loop.time() + timeout_ms / 1000
+    while loop.time() < deadline:
+        found = await _find_slider(page)
+        if found:
+            return found
+        await page.wait_for_timeout(500)
+    return None
+
+
+def _drag_path(x0: float, y0: float, x1: float, y1: float, rng=random) -> list:
+    """Points for a human-looking drag: slow start, fast middle, slow end, a few px of
+    vertical wobble, a small overshoot that settles back on the target."""
+    steps = rng.randint(38, 55)
+    overshoot = rng.uniform(2, 6)
+    wobble = rng.uniform(1.0, 2.5)
+    phase = rng.uniform(0, math.pi)
+    pts = []
+    for i in range(1, steps + 1):
+        t = i / steps
+        e = t * t * (3 - 2 * t)                              # smoothstep
+        x = x0 + (x1 + overshoot - x0) * e
+        y = y0 + math.sin(t * math.pi * 2 + phase) * wobble * (1 - t) + rng.gauss(0, 0.35)
+        pts.append((x, y))
+    for k in range(1, 5):
+        pts.append((x1 + overshoot * (1 - k / 4), y1 + rng.gauss(0, 0.3)))
+    return pts
+
+
+async def _drag(page, x0: float, y0: float, x1: float, y1: float) -> None:
+    await _move_mouse(page, x0, y0)
+    await page.wait_for_timeout(random.randint(200, 450))
+    await page.mouse.down()
+    await page.wait_for_timeout(random.randint(120, 280))
+    pts = _drag_path(x0, y0, x1, y1)
+    base_ms = random.uniform(900, 1700) / len(pts)
+    try:
+        for x, y in pts:
+            await page.mouse.move(x, y)
+            await page.wait_for_timeout(max(5, int(base_ms * random.uniform(0.6, 1.4))))
+        await page.wait_for_timeout(random.randint(80, 220))
+    finally:
+        await page.mouse.up()
+
+
+async def solve_slider(page, log: Callable[..., None], attempts: int = 3) -> bool:
+    """'Slide right to secure your access': drag the handle to the end with a human-like path."""
+    for attempt in range(1, attempts + 1):
+        found = await _wait_for_slider(page, 8_000)
+        if not found:
+            log("[slider] handle not found (attempt %s); frames=%s", attempt,
+                [f.url[:70] for f in page.frames][:6])
+            continue
+        h = found["handle"]
+        x0 = h["x"] + h["width"] / 2 + random.uniform(-3, 3)
+        y0 = h["y"] + h["height"] / 2 + random.uniform(-2, 2)
+        x1 = found["end_x"]
+        if x1 - x0 < 30:
+            log("[slider] drag distance only %.0fpx; the target was probably misread", x1 - x0)
+        log("[slider] dragging (%.0f,%.0f) -> x=%.0f (attempt %s)", x0, y0, x1, attempt)
+        await _drag(page, x0, y0, x1, y0)
+        if await _wait_gone(page, "slider", 10_000):
+            log("[slider] cleared on attempt %s", attempt)
+            return True
+        log("[slider] still showing after attempt %s", attempt)
+    log("[slider] not cleared. If the drag lands on the target and the slider just resets, the "
+        "challenge is rejecting the browser fingerprint / IP, not the drag.")
+    return False
